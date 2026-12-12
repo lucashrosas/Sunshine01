@@ -2500,33 +2500,34 @@ namespace stream {
       latency_log::set_log_sink([](latency_log::level_e level, const std::string &message) {
         switch (level) {
           case latency_log::level_e::debug:
-            BOOST_LOG(debug) << message;
+            BOOST_LOG(::debug) << message;
             break;
           case latency_log::level_e::info:
-            BOOST_LOG(info) << message;
+            BOOST_LOG(::info) << message;
             break;
           case latency_log::level_e::warning:
-            BOOST_LOG(warning) << message;
+            BOOST_LOG(::warning) << message;
             break;
           case latency_log::level_e::error:
-            BOOST_LOG(error) << message;
+            BOOST_LOG(::error) << message;
             break;
         }
       });
       const auto &monitor = session->config.monitor;
-      latency_log::session_info_t info;
-      info.client_address = address.to_string();
-      info.width = monitor.width;
-      info.height = monitor.height;
-      info.framerate = monitor.framerate;
-      info.bitrate_kbps = monitor.bitrate;
-      info.codec = monitor.videoFormat == 0 ? "h264" : monitor.videoFormat == 1 ? "hevc" :
+      // Named timeline_info: a local called `info` hides the global `info` logger used by BOOST_LOG(info).
+      latency_log::session_info_t timeline_info;
+      timeline_info.client_address = address.to_string();
+      timeline_info.width = monitor.width;
+      timeline_info.height = monitor.height;
+      timeline_info.framerate = monitor.framerate;
+      timeline_info.bitrate_kbps = monitor.bitrate;
+      timeline_info.codec = monitor.videoFormat == 0 ? "h264" : monitor.videoFormat == 1 ? "hevc" :
                                                                                   "av1";
-      info.packet_size = session->config.packetsize;
-      info.fec_percentage = config::stream.fec_percentage;
-      info.slices_per_frame = monitor.slicesPerFrame;
-      info.adaptive_bitrate = std::string {adaptive_bitrate::to_string(config::stream.adaptive_bitrate)};
-      timeline_started = latency_log::start_session(std::filesystem::path {config::sunshine.log_file}.parent_path(), info, config::stream.latency_log_keep);
+      timeline_info.packet_size = session->config.packetsize;
+      timeline_info.fec_percentage = config::stream.fec_percentage;
+      timeline_info.slices_per_frame = monitor.slicesPerFrame;
+      timeline_info.adaptive_bitrate = std::string {adaptive_bitrate::to_string(config::stream.adaptive_bitrate)};
+      timeline_started = latency_log::start_session(std::filesystem::path {config::sunshine.log_file}.parent_path(), timeline_info, config::stream.latency_log_keep);
       if (!timeline_started) {
         BOOST_LOG(info) << "Latency log: not recording this session (another session is already being recorded or the folder could not be created)"sv;
       }
