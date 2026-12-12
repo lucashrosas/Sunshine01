@@ -19,6 +19,7 @@
 #include <rs.h>
 
 // Keep this separate so clang-format preserves the include order.
+#include "adaptive_bitrate.h"
 #include "compat/moonlight.h"
 
 // local includes
@@ -30,6 +31,7 @@
 #include "network.h"
 #include "platform/common.h"
 #include "process.h"
+#include "stat_trackers.h"
 #include "stream.h"
 #include "sync.h"
 #include "system_tray.h"
@@ -72,6 +74,14 @@ static const std::array<short, 17> packetTypes = {
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
   0x5504,  // Set player indicator LEDs (Sunshine protocol extension)
 };
+
+/**
+ * @brief Control-message type of the per-frame FEC status that Moonlight sends to Sunshine hosts.
+ *
+ * Moonlight sends it (client to host) when a frame needed FEC recovery or could not be recovered.
+ * The same number is used for the host-to-client RGB LED message, which travels the other way.
+ */
+constexpr std::uint16_t FRAME_FEC_STATUS_TYPE = 0x5502;
 
 namespace asio = boost::asio;
 namespace sys = boost::system;
@@ -531,6 +541,8 @@ namespace stream {
 
       safe::mail_raw_t::event_t<bool> idr_events;  ///< Event requesting an instantaneous decoder refresh frame.
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;  ///< Event carrying the reference-frame range to invalidate.
+      safe::mail_raw_t::event_t<int> dynamic_bitrate_events;  ///< Event carrying a new encoder bitrate chosen by the adaptive bitrate controller.
+      std::unique_ptr<adaptive_bitrate::controller_t> adaptive_bitrate;  ///< Adaptive bitrate controller, or null when the feature is disabled.
 
       std::unique_ptr<platf::deinit_t> qos;  ///< Lifetime guard for video-socket QoS configuration.
     } video;  ///< Video worker thread state for the active stream.
@@ -1204,6 +1216,43 @@ namespace stream {
   }
 
   /**
+   * @brief Let the adaptive bitrate controller evaluate its window and pass any new bitrate to the encoder.
+   *
+   * @param session Stream session whose controller should be updated.
+   */
+  static void update_adaptive_bitrate(session_t *session) {
+    auto &controller = session->video.adaptive_bitrate;
+    if (!controller) {
+      return;
+    }
+
+    auto report = controller->update(std::chrono::steady_clock::now());
+    if (!report) {
+      return;
+    }
+
+    auto loss_percent = stat_trackers::two_digits_after_decimal();
+    if (report->changed()) {
+      BOOST_LOG(info)
+        << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: "sv
+        << report->previous_bitrate_kbps << " -> "sv << report->bitrate_kbps << " kbps ("sv
+        << (report->congested ? "congestion"sv : "clean network"sv)
+        << ", sent "sv << report->data_packets_sent << ", lost "sv << report->data_packets_lost
+        << " = "sv << (loss_percent % (report->loss_ratio * 100.0)).str() << "%, frames lost "sv << report->frame_losses << ')';
+      session->video.dynamic_bitrate_events->raise(report->bitrate_kbps);
+    } else if (report->congested || report->data_packets_lost > 0) {
+      BOOST_LOG(debug)
+        << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: holding "sv
+        << report->bitrate_kbps << " kbps (sent "sv << report->data_packets_sent << ", lost "sv << report->data_packets_lost
+        << " = "sv << (loss_percent % (report->loss_ratio * 100.0)).str() << "%, frames lost "sv << report->frame_losses << ')';
+    } else {
+      BOOST_LOG(verbose)
+        << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: "sv
+        << report->bitrate_kbps << " kbps, clean window ("sv << report->data_packets_sent << " packets sent)"sv;
+    }
+  }
+
+  /**
    * @brief Run the broadcast control-channel worker thread.
    *
    * @param server RTSP server instance handling the request.
@@ -1211,6 +1260,30 @@ namespace stream {
   void controlBroadcastThread(control_server_t *server) {
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
+
+      // Moonlight pings every 100 ms, which gives the adaptive bitrate controller a steady clock
+      update_adaptive_bitrate(session);
+    });
+
+    server->map(FRAME_FEC_STATUS_TYPE, [](session_t *session, const std::string_view &payload) {
+      auto status = adaptive_bitrate::parse_frame_fec_status(payload);
+      if (!status) {
+        BOOST_LOG(debug) << "type [FRAME_FEC_STATUS] payload too short: "sv << payload.size() << " bytes"sv;
+        return;
+      }
+
+      BOOST_LOG(verbose)
+        << "type [FRAME_FEC_STATUS] frame "sv << status->frame_index
+        << " block "sv << (int) status->multi_fec_block_index + 1 << '/' << (int) status->multi_fec_block_count
+        << " data "sv << status->received_data_packets << '/' << status->total_data_packets
+        << " parity "sv << status->received_parity_packets << '/' << status->total_parity_packets
+        << " fec "sv << (int) status->fec_percentage << '%'
+        << (status->unrecoverable() ? " UNRECOVERABLE"sv : ""sv);
+
+      if (session->video.adaptive_bitrate) {
+        session->video.adaptive_bitrate->on_frame_fec_status(*status);
+        update_adaptive_bitrate(session);
+      }
     });
 
     server->map(packetTypes[IDX_START_A], [&](session_t *session, const std::string_view &payload) {
@@ -1240,6 +1313,10 @@ namespace stream {
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
 
+      if (session->video.adaptive_bitrate) {
+        session->video.adaptive_bitrate->on_frame_loss();
+      }
+
       session->video.idr_events->raise(true);
     });
 
@@ -1252,6 +1329,10 @@ namespace stream {
         << "type [IDX_INVALIDATE_REF_FRAMES]"sv << std::endl
         << "firstFrame [" << firstFrame << ']' << std::endl
         << "lastFrame [" << lastFrame << ']';
+
+      if (session->video.adaptive_bitrate) {
+        session->video.adaptive_bitrate->on_frame_loss();
+      }
 
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
     });
@@ -1847,6 +1928,10 @@ namespace stream {
             if (x == payload_packets - 1) {
               inspect->packet.flags |= FLAG_EOF;
             }
+          }
+
+          if (session->video.adaptive_bitrate) {
+            session->video.adaptive_bitrate->on_data_packets_sent(payload_packets);
           }
 
           frame_fec_latency_logger.first_point_now();
@@ -2481,6 +2566,22 @@ namespace stream {
 
       session->video.idr_events = mail->event<bool>(mail::idr);
       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+      session->video.dynamic_bitrate_events = mail->event<int>(mail::dynamic_bitrate);
+      if (config::stream.adaptive_bitrate != adaptive_bitrate::mode_e::disabled) {
+        auto ceiling_kbps = config.monitor.bitrate;
+        if (config::video.max_bitrate > 0) {
+          ceiling_kbps = std::min(ceiling_kbps, config::video.max_bitrate);
+        }
+        session->video.adaptive_bitrate = std::make_unique<adaptive_bitrate::controller_t>(
+          config::stream.adaptive_bitrate,
+          ceiling_kbps,
+          std::chrono::steady_clock::now()
+        );
+        BOOST_LOG(info)
+          << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(config::stream.adaptive_bitrate) << "] enabled: "sv
+          << session->video.adaptive_bitrate->min_bitrate_kbps() << " to "sv
+          << session->video.adaptive_bitrate->max_bitrate_kbps() << " kbps"sv;
+      }
       session->video.lowseq = 0;
       session->video.ping_payload = launch_session.av_ping_payload;
       if (config.encryptionFlagsEnabled & SS_ENC_VIDEO) {

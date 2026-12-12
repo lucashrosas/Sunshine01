@@ -606,6 +606,20 @@ namespace video {
     }
 
     /**
+     * @brief Change the NVENC target bitrate without restarting the encoder.
+     *
+     * @param bitrate_kbps New target bitrate in kbps.
+     * @return `true` when NVENC applied the bitrate.
+     */
+    bool set_bitrate(int bitrate_kbps) override {
+      if (!device || !device->nvenc || bitrate_kbps <= 0) {
+        return false;
+      }
+
+      return device->nvenc->set_bitrate(static_cast<std::uint32_t>(bitrate_kbps));
+    }
+
+    /**
      * @brief Submit the next frame to NVENC and return the encoded payload.
      *
      * @param frame_index Monotonic frame index assigned by the video pipeline.
@@ -2707,6 +2721,7 @@ namespace video {
    * @brief Run one encode loop for a display capture stream.
    *
    * @param frame_nr Frame counter updated as frames are encoded.
+   * @param dynamic_bitrate_kbps Bitrate chosen by the adaptive bitrate controller, kept across encoder restarts. Zero means none.
    * @param mail Session mail bus.
    * @param images Captured image event source.
    * @param config Video configuration.
@@ -2718,6 +2733,7 @@ namespace video {
    */
   void encode_run(
     int &frame_nr,  // Store progress of the frame number
+    int &dynamic_bitrate_kbps,  // Store the adaptive bitrate across encoder restarts
     safe::mail_t mail,
     img_event_t images,
     config_t config,
@@ -2758,6 +2774,27 @@ namespace video {
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
     auto idr_events = mail->event<bool>(mail::idr);
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+    auto dynamic_bitrate_events = mail->event<int>(mail::dynamic_bitrate);
+    bool warned_bitrate_unsupported = false;
+
+    // Apply a bitrate change requested by the adaptive bitrate controller, logging once when the encoder can't do it.
+    auto apply_dynamic_bitrate = [&](int bitrate_kbps) {
+      if (session->set_bitrate(bitrate_kbps)) {
+        BOOST_LOG(info) << "Adaptive bitrate: encoder now targets "sv << bitrate_kbps << " kbps"sv;
+        return true;
+      }
+      if (!warned_bitrate_unsupported) {
+        BOOST_LOG(warning) << "Adaptive bitrate: this encoder can't change bitrate while streaming, keeping "sv << config.bitrate << " kbps"sv;
+        warned_bitrate_unsupported = true;
+      }
+      return false;
+    };
+
+    // After an encoder restart, go back to the bitrate the controller had chosen instead of the session's starting bitrate.
+    if (dynamic_bitrate_kbps > 0 && dynamic_bitrate_kbps != config.bitrate) {
+      BOOST_LOG(info) << "Adaptive bitrate: restoring "sv << dynamic_bitrate_kbps << " kbps after encoder restart"sv;
+      apply_dynamic_bitrate(dynamic_bitrate_kbps);
+    }
 
     {
       // Load a dummy image into the AVFrame to ensure we have something to encode
@@ -2776,6 +2813,12 @@ namespace video {
       while (invalidate_ref_frames_events->peek()) {
         if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
           session->invalidate_ref_frames(frames->first, frames->second);
+        }
+      }
+
+      if (dynamic_bitrate_events->peek()) {
+        if (auto bitrate_kbps = dynamic_bitrate_events->pop(0ms); bitrate_kbps && apply_dynamic_bitrate(*bitrate_kbps)) {
+          dynamic_bitrate_kbps = *bitrate_kbps;
         }
       }
 
@@ -3210,6 +3253,7 @@ namespace video {
     }
 
     int frame_nr = 1;
+    int dynamic_bitrate_kbps = 0;
 
     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
@@ -3255,6 +3299,7 @@ namespace video {
 
       encode_run(
         frame_nr,
+        dynamic_bitrate_kbps,
         mail,
         images,
         config,

@@ -92,6 +92,13 @@ namespace NVENC_NAMESPACE {
      */
     bool invalidate_ref_frames(uint64_t first_frame, uint64_t last_frame) override;
 
+    /**
+     * @brief Change the target bitrate with `NvEncReconfigureEncoder()`, keeping the encoder state and avoiding an IDR frame.
+     * @param bitrate_kbps New target bitrate in kbps.
+     * @return `true` on success, `false` when there is no encoder or the driver rejected the change.
+     */
+    bool set_bitrate(std::uint32_t bitrate_kbps) override;
+
   protected:
     /**
      * @brief Required. Used for loading NvEnc library and setting `nvenc` variable with `NvEncodeAPICreateInstance()`.
@@ -352,6 +359,18 @@ namespace NVENC_NAMESPACE {
       std::pair<uint64_t, uint64_t> last_rfi_range;
       logging::min_max_avg_periodic_logger<double> frame_size_logger = {debug, "NvEnc: encoded frame sizes in kB", ""};
     } encoder_state;
+
+    /**
+     * @brief Parameters kept from `create_encoder()` so `set_bitrate()` can reconfigure the running encoder.
+     */
+    struct {
+      NV_ENC_INITIALIZE_PARAMS init_params = {};  ///< Initialization parameters the encoder was created with.
+      NV_ENC_CONFIG enc_config = {};  ///< Encoder configuration currently applied.
+      int framerate = 0;  ///< Client frame rate used to size the VBV buffer.
+      int vbv_percentage_increase = 0;  ///< Configured VBV size increase in percent.
+      bool custom_vbv = false;  ///< Whether the GPU accepts a custom VBV buffer size.
+      bool valid = false;  ///< Whether the stored parameters belong to the current encoder.
+    } reconfigure_state;
   };
 
 }  // namespace NVENC_NAMESPACE

@@ -62,6 +62,7 @@ namespace mail {
   MAIL(invalidate_ref_frames);  ///< Invalidate ref frames.
   MAIL(gamepad_feedback);  ///< Gamepad feedback.
   MAIL(hdr);  ///< HDR.
+  MAIL(dynamic_bitrate);  ///< New video bitrate in kbps chosen by the adaptive bitrate controller.
 #undef MAIL
 
 }  // namespace mail

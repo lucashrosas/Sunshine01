@@ -236,6 +236,27 @@ TEST_F(ConfigPersistenceTest, ParsesDscpTaggingOption) {
 }
 
 /**
+ * @brief Verify the adaptive bitrate option parses each mode and falls back to disabled.
+ */
+TEST_F(ConfigPersistenceTest, ParsesAdaptiveBitrateOption) {
+  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
+
+  config::apply_config_for_test("adaptive_bitrate = wifi\n");
+  EXPECT_EQ(config::stream.adaptive_bitrate, adaptive_bitrate::mode_e::wifi);
+
+  config::apply_config_for_test("adaptive_bitrate = wired\n");
+  EXPECT_EQ(config::stream.adaptive_bitrate, adaptive_bitrate::mode_e::wired);
+
+  config::apply_config_for_test("adaptive_bitrate = unknown\n");
+  EXPECT_EQ(config::stream.adaptive_bitrate, adaptive_bitrate::mode_e::disabled);
+
+  config::apply_config_for_test("adaptive_bitrate = disabled\n");
+  EXPECT_EQ(config::stream.adaptive_bitrate, adaptive_bitrate::mode_e::disabled);
+}
+
+/**
  * @brief Verify mixed-case boolean values update configuration correctly.
  */
 TEST_F(ConfigPersistenceTest, ParsesBooleanOptionsCaseInsensitively) {

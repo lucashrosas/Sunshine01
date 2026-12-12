@@ -14,6 +14,7 @@
 #include <vector>
 
 // local includes
+#include "adaptive_bitrate.h"
 #include "nvenc/nvenc_config.h"
 #include "string_hash.h"
 
@@ -277,6 +278,8 @@ namespace config {
     int packetsize;  ///< Maximum payload size for network packets.
 
     bool dscp_tagging;  ///< Allow DSCP tagging of audio and video traffic when requested by the client.
+
+    adaptive_bitrate::mode_e adaptive_bitrate;  ///< Adaptive video bitrate mode: disabled, Wi-Fi or wired.
   };
 
   /**

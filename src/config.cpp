@@ -822,6 +822,8 @@ namespace config {
     ENCRYPTION_MODE_OPPORTUNISTIC,  // wan_encryption_mode
     0,  // packetsize
     true,  // dscp_tagging
+
+    adaptive_bitrate::mode_e::disabled,  // adaptive_bitrate
   };
 
   /**
@@ -1853,6 +1855,7 @@ namespace config {
     int_between_f(vars, "wan_encryption_mode", stream.wan_encryption_mode, {0, 2});
     int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
     bool_f(vars, "dscp_tagging", stream.dscp_tagging);
+    generic_f(vars, "adaptive_bitrate", stream.adaptive_bitrate, adaptive_bitrate::mode_from_view);
 
     path_f(vars, "file_apps", stream.file_apps);
 #ifndef __ANDROID__

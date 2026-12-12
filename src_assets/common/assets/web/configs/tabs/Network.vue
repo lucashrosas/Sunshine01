@@ -182,5 +182,16 @@ const effectivePort = computed(() => Number(config.value?.port ?? defaultMoonlig
               default="true"
     ></Checkbox>
 
+    <!-- Adaptive Bitrate -->
+    <div class="mb-3">
+      <label for="adaptive_bitrate" class="form-label">{{ $t('config.adaptive_bitrate') }}</label>
+      <select id="adaptive_bitrate" class="form-select" v-model="config.adaptive_bitrate">
+        <option value="disabled">{{ $t('config.adaptive_bitrate_disabled') }}</option>
+        <option value="wifi">{{ $t('config.adaptive_bitrate_wifi') }}</option>
+        <option value="wired">{{ $t('config.adaptive_bitrate_wired') }}</option>
+      </select>
+      <div class="form-text">{{ $t('config.adaptive_bitrate_desc') }}</div>
+    </div>
+
   </div>
 </template>
