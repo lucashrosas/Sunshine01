@@ -2805,7 +2805,7 @@ namespace video {
     };
 
     // After an encoder restart, go back to the bitrate the controller had chosen instead of the session's starting bitrate.
-    if (dynamic_bitrate_kbps > 0 && dynamic_bitrate_kbps != config.bitrate) {
+    if (dynamic_bitrate_kbps > 0 && dynamic_bitrate_kbps != adaptive_bitrate::capped_bitrate_kbps(config.bitrate, config::video.max_bitrate)) {
       BOOST_LOG(info) << "Adaptive bitrate: restoring "sv << dynamic_bitrate_kbps << " kbps after encoder restart"sv;
       apply_dynamic_bitrate(dynamic_bitrate_kbps);
     }

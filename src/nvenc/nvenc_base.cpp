@@ -17,6 +17,7 @@
 
 // local includes
 #include "nvenc_utils.h"
+#include "src/adaptive_bitrate.h"
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/utility.h"
@@ -272,9 +273,14 @@ namespace NVENC_NAMESPACE {
     }
 
     enc_config.rcParams.enableAQ = config.adaptive_quantization;
-    enc_config.rcParams.averageBitRate = client_config.bitrate * 1000;
+    // Honor max_bitrate like the other encoders, so NVENC and the adaptive bitrate controller start from the same bitrate.
+    const auto bitrate_kbps = adaptive_bitrate::capped_bitrate_kbps(client_config.bitrate, ::config::video.max_bitrate);
+    if (bitrate_kbps != client_config.bitrate) {
+      BOOST_LOG(info) << "NvEnc: client asked for " << client_config.bitrate << " kbps, max_bitrate caps it at " << bitrate_kbps << " kbps";
+    }
+    enc_config.rcParams.averageBitRate = bitrate_kbps * 1000;
     if (get_encoder_cap(encode_guid, NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE)) {
-      enc_config.rcParams.vbvBufferSize = client_config.bitrate * 1000 / client_config.framerate;
+      enc_config.rcParams.vbvBufferSize = bitrate_kbps * 1000 / client_config.framerate;
       if (config.vbv_percentage_increase > 0) {
         enc_config.rcParams.vbvBufferSize += enc_config.rcParams.vbvBufferSize * config.vbv_percentage_increase / 100;
       }
@@ -673,7 +679,7 @@ namespace NVENC_NAMESPACE {
 
     auto frame_size_format = stat_trackers::two_digits_after_decimal();
     BOOST_LOG(debug) << "NvEnc: requested encoded frame size "
-                     << frame_size_format % (client_config.bitrate / 8. / client_config.framerate) << " kB";
+                     << frame_size_format % (enc_config.rcParams.averageBitRate / 8000. / client_config.framerate) << " kB";
     log_created_encoder(init_params, enc_config, config, client_config, buffer_format);
 
     reconfigure_state.init_params = init_params;

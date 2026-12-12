@@ -75,6 +75,35 @@ namespace {
     now += 500ms;
     return controller.update(now);
   }
+
+  /**
+   * @brief Run one window where FEC couldn't rebuild a block.
+   *
+   * @param controller Controller under test.
+   * @param now Current time, advanced by one window.
+   * @param lost Data packets lost out of 1000, in one block whose parity also got lost.
+   * @return Report of the window.
+   */
+  std::optional<adaptive_bitrate::window_report_t> unrecovered_window(controller_t &controller, clock::time_point &now, std::uint16_t lost) {
+    controller.on_data_packets_sent(1000);
+    controller.on_frame_fec_status(make_status(1000, static_cast<std::uint16_t>(1000 - lost), 200, 0));
+    now += 500ms;
+    return controller.update(now);
+  }
+
+  /**
+   * @brief Run clean windows until the startup grace for IDR and invalidation requests is over.
+   *
+   * @param controller Controller under test.
+   * @param now Current time, advanced past the grace.
+   */
+  void skip_startup_grace(controller_t &controller, clock::time_point &now) {
+    const auto grace = adaptive_bitrate::profile_for(controller.mode()).frame_request_startup_grace;
+    const auto end = now + grace;
+    while (now < end) {
+      clean_window(controller, now);
+    }
+  }
 }  // namespace
 
 TEST(AdaptiveBitrateModeTests, ParsesKnownModes) {
@@ -98,15 +127,36 @@ TEST(AdaptiveBitrateProfileTests, WiredToleratesMoreLossThanWifi) {
   const auto wifi = adaptive_bitrate::profile_for(mode_e::wifi);
   const auto wired = adaptive_bitrate::profile_for(mode_e::wired);
   EXPECT_LT(wifi.loss_threshold, wired.loss_threshold);
+  EXPECT_LT(wifi.recovered_loss_threshold, wired.recovered_loss_threshold);
   EXPECT_LT(wifi.frame_loss_threshold, wired.frame_loss_threshold);
   EXPECT_LT(wifi.min_fraction, wired.min_fraction);
   EXPECT_LT(wifi.decrease_factor, wired.decrease_factor);
+}
+
+TEST(AdaptiveBitrateProfileTests, RecoveredLossNeedsMoreThanUnrecoveredLoss) {
+  for (const auto mode : {mode_e::wifi, mode_e::wired}) {
+    const auto profile = adaptive_bitrate::profile_for(mode);
+    EXPECT_GT(profile.recovered_loss_threshold, profile.loss_threshold) << adaptive_bitrate::to_string(mode);
+    EXPECT_EQ(profile.frame_requests_in_a_row, 2) << adaptive_bitrate::to_string(mode);
+    EXPECT_GT(profile.frame_request_startup_grace, 0ms) << adaptive_bitrate::to_string(mode);
+  }
+}
+
+TEST(AdaptiveBitrateCapTests, MaxBitrateCapsRequestedBitrate) {
+  EXPECT_EQ(adaptive_bitrate::capped_bitrate_kbps(30000, 20000), 20000);
+  EXPECT_EQ(adaptive_bitrate::capped_bitrate_kbps(15000, 20000), 15000);
+}
+
+TEST(AdaptiveBitrateCapTests, ZeroOrNegativeMaxBitrateMeansNoCap) {
+  EXPECT_EQ(adaptive_bitrate::capped_bitrate_kbps(30000, 0), 30000);
+  EXPECT_EQ(adaptive_bitrate::capped_bitrate_kbps(30000, -1), 30000);
 }
 
 TEST(AdaptiveBitrateProfileTests, DisabledUsesWifiProfile) {
   const auto disabled = adaptive_bitrate::profile_for(mode_e::disabled);
   const auto wifi = adaptive_bitrate::profile_for(mode_e::wifi);
   EXPECT_EQ(disabled.loss_threshold, wifi.loss_threshold);
+  EXPECT_EQ(disabled.recovered_loss_threshold, wifi.recovered_loss_threshold);
   EXPECT_EQ(disabled.window, wifi.window);
 }
 
@@ -211,51 +261,169 @@ TEST(AdaptiveBitrateControllerTests, CleanNetworkKeepsCeiling) {
   }
 }
 
-TEST(AdaptiveBitrateControllerTests, WifiDecreasesOnPacketLoss) {
+TEST(AdaptiveBitrateControllerTests, WifiKeepsBitrateWhenFecRecoversTheLoss) {
   auto now = clock::now();
   controller_t controller {mode_e::wifi, 20000, now};
   auto report = lossy_window(controller, now, 40);
   ASSERT_TRUE(report);
-  EXPECT_TRUE(report->congested);
-  EXPECT_TRUE(report->changed());
+  EXPECT_FALSE(report->congested);
+  EXPECT_FALSE(report->changed());
   EXPECT_EQ(report->data_packets_sent, 1000u);
   EXPECT_EQ(report->data_packets_lost, 40u);
+  EXPECT_EQ(report->data_packets_recovered, 40u);
+  EXPECT_EQ(report->data_packets_unrecovered, 0u);
   EXPECT_DOUBLE_EQ(report->loss_ratio, 0.04);
+  EXPECT_DOUBLE_EQ(report->recovered_loss_ratio, 0.04);
+  EXPECT_DOUBLE_EQ(report->unrecovered_loss_ratio, 0.0);
+  EXPECT_EQ(report->bitrate_kbps, 20000);
+}
+
+TEST(AdaptiveBitrateControllerTests, WifiDecreasesOnHeavyRecoveredLoss) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wifi, 20000, now};
+  auto report = lossy_window(controller, now, 100);
+  ASSERT_TRUE(report);
+  EXPECT_TRUE(report->congested);
+  EXPECT_TRUE(report->recovered_loss_congestion);
+  EXPECT_FALSE(report->unrecovered_loss_congestion);
+  EXPECT_FALSE(report->frame_loss_congestion);
   EXPECT_EQ(report->previous_bitrate_kbps, 20000);
   EXPECT_EQ(report->bitrate_kbps, 15000);
 }
 
-TEST(AdaptiveBitrateControllerTests, WiredIgnoresLossThatWifiReactsTo) {
+TEST(AdaptiveBitrateControllerTests, WiredToleratesRecoveredLossThatWifiReactsTo) {
   auto now = clock::now();
   controller_t controller {mode_e::wired, 20000, now};
-  auto report = lossy_window(controller, now, 40);
+  auto report = lossy_window(controller, now, 100);
   ASSERT_TRUE(report);
   EXPECT_FALSE(report->congested);
   EXPECT_EQ(report->bitrate_kbps, 20000);
 }
 
-TEST(AdaptiveBitrateControllerTests, WifiDecreasesOnSingleFrameLoss) {
+TEST(AdaptiveBitrateControllerTests, WifiDecreasesOnUnrecoveredLoss) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wifi, 20000, now};
+  auto report = unrecovered_window(controller, now, 40);
+  ASSERT_TRUE(report);
+  EXPECT_EQ(report->data_packets_unrecovered, 40u);
+  EXPECT_EQ(report->data_packets_recovered, 0u);
+  EXPECT_TRUE(report->unrecovered_loss_congestion);
+  EXPECT_FALSE(report->recovered_loss_congestion);
+  EXPECT_EQ(report->fec_frame_losses, 1);
+  EXPECT_TRUE(report->congested);
+  EXPECT_EQ(report->bitrate_kbps, 15000);
+}
+
+TEST(AdaptiveBitrateControllerTests, WiredIgnoresUnrecoveredLossThatWifiReactsTo) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wired, 20000, now};
+  auto report = unrecovered_window(controller, now, 40);
+  ASSERT_TRUE(report);
+  EXPECT_FALSE(report->unrecovered_loss_congestion);
+  EXPECT_FALSE(report->frame_loss_congestion);
+  EXPECT_FALSE(report->congested);
+  EXPECT_EQ(report->bitrate_kbps, 20000);
+}
+
+TEST(AdaptiveBitrateControllerTests, WifiDecreasesOnSingleUnrecoverableFrame) {
   auto now = clock::now();
   controller_t controller {mode_e::wifi, 20000, now};
   controller.on_data_packets_sent(1000);
-  controller.on_frame_loss();
+  controller.on_frame_fec_status(make_status(10, 5, 2, 1));
   now += 500ms;
   auto report = controller.update(now);
   ASSERT_TRUE(report);
   EXPECT_EQ(report->frame_losses, 1);
-  EXPECT_TRUE(report->congested);
+  EXPECT_TRUE(report->frame_loss_congestion);
   EXPECT_EQ(report->bitrate_kbps, 15000);
+}
+
+TEST(AdaptiveBitrateControllerTests, SingleIdrRequestDoesNotCount) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wifi, 20000, now};
+  skip_startup_grace(controller, now);
+  controller.on_data_packets_sent(1000);
+  controller.on_frame_loss(now);
+  now += 500ms;
+  auto report = controller.update(now);
+  ASSERT_TRUE(report);
+  EXPECT_EQ(report->frame_requests, 1);
+  EXPECT_EQ(report->counted_frame_requests, 0);
+  EXPECT_EQ(report->frame_losses, 0);
+  EXPECT_FALSE(report->congested);
+
+  // Nothing in the next window either: the lone request is dropped
+  report = clean_window(controller, now);
+  ASSERT_TRUE(report);
+  EXPECT_FALSE(report->congested);
+  EXPECT_EQ(report->bitrate_kbps, 20000);
+}
+
+TEST(AdaptiveBitrateControllerTests, TwoRequestsInOneWindowCount) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wifi, 20000, now};
+  skip_startup_grace(controller, now);
+  controller.on_data_packets_sent(1000);
+  controller.on_frame_loss(now);
+  controller.on_frame_loss(now);
+  now += 500ms;
+  auto report = controller.update(now);
+  ASSERT_TRUE(report);
+  EXPECT_EQ(report->counted_frame_requests, 2);
+  EXPECT_TRUE(report->frame_loss_congestion);
+  EXPECT_EQ(report->bitrate_kbps, 15000);
+}
+
+TEST(AdaptiveBitrateControllerTests, RequestsInConsecutiveWindowsCount) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wifi, 20000, now};
+  skip_startup_grace(controller, now);
+  controller.on_data_packets_sent(1000);
+  controller.on_frame_loss(now);
+  now += 500ms;
+  auto report = controller.update(now);
+  ASSERT_TRUE(report);
+  EXPECT_FALSE(report->congested);
+
+  controller.on_data_packets_sent(1000);
+  controller.on_frame_loss(now);
+  now += 500ms;
+  report = controller.update(now);
+  ASSERT_TRUE(report);
+  EXPECT_EQ(report->frame_requests, 1);
+  EXPECT_EQ(report->counted_frame_requests, 2);
+  EXPECT_TRUE(report->frame_loss_congestion);
+  EXPECT_EQ(report->bitrate_kbps, 15000);
+}
+
+TEST(AdaptiveBitrateControllerTests, RequestsDuringStartupGraceAreIgnored) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wifi, 20000, now};
+  controller.on_data_packets_sent(1000);
+  controller.on_frame_loss(now);
+  controller.on_frame_loss(now + 100ms);
+  controller.on_frame_loss(now + 200ms);
+  now += 500ms;
+  auto report = controller.update(now);
+  ASSERT_TRUE(report);
+  EXPECT_EQ(report->ignored_frame_requests, 3);
+  EXPECT_EQ(report->frame_requests, 0);
+  EXPECT_EQ(report->frame_losses, 0);
+  EXPECT_FALSE(report->congested);
+  EXPECT_EQ(report->bitrate_kbps, 20000);
 }
 
 TEST(AdaptiveBitrateControllerTests, FecAndInvalidationOfSameFrameCountOnce) {
   auto now = clock::now();
   controller_t controller {mode_e::wired, 20000, now};
+  skip_startup_grace(controller, now);
   controller.on_data_packets_sent(1000);
   controller.on_frame_fec_status(make_status(10, 5, 2, 1));
-  controller.on_frame_loss();
+  controller.on_frame_loss(now);
   now += 500ms;
   auto report = controller.update(now);
   ASSERT_TRUE(report);
+  EXPECT_EQ(report->fec_frame_losses, 1);
   EXPECT_EQ(report->frame_losses, 1);
   EXPECT_FALSE(report->congested);
 }
@@ -315,8 +483,9 @@ TEST(AdaptiveBitrateControllerTests, RecoversAfterCleanPeriod) {
 TEST(AdaptiveBitrateControllerTests, NewCongestionRestartsCleanTimer) {
   auto now = clock::now();
   controller_t controller {mode_e::wired, 20000, now};
-  controller.on_frame_loss();
-  controller.on_frame_loss();
+  skip_startup_grace(controller, now);
+  controller.on_frame_loss(now);
+  controller.on_frame_loss(now);
   now += 500ms;
   ASSERT_EQ(controller.update(now)->bitrate_kbps, 17000);
 
@@ -324,8 +493,8 @@ TEST(AdaptiveBitrateControllerTests, NewCongestionRestartsCleanTimer) {
   clean_window(controller, now);
   clean_window(controller, now);
   // New congestion lowers the bitrate again and restarts the clean timer
-  controller.on_frame_loss();
-  controller.on_frame_loss();
+  controller.on_frame_loss(now);
+  controller.on_frame_loss(now);
   now += 500ms;
   auto report = controller.update(now);
   ASSERT_TRUE(report);

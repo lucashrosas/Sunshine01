@@ -79,7 +79,10 @@ namespace adaptive_bitrate {
     if (mode == mode_e::wired) {
       return profile_t {
         .loss_threshold = 0.06,
+        .recovered_loss_threshold = 0.15,
         .frame_loss_threshold = 2,
+        .frame_requests_in_a_row = 2,
+        .frame_request_startup_grace = 3000ms,
         .decrease_factor = 0.85,
         .increase_step = 0.10,
         .min_fraction = 0.50,
@@ -91,7 +94,10 @@ namespace adaptive_bitrate {
 
     return profile_t {
       .loss_threshold = 0.03,
+      .recovered_loss_threshold = 0.10,
       .frame_loss_threshold = 1,
+      .frame_requests_in_a_row = 2,
+      .frame_request_startup_grace = 3000ms,
       .decrease_factor = 0.75,
       .increase_step = 0.05,
       .min_fraction = 0.25,
@@ -99,6 +105,10 @@ namespace adaptive_bitrate {
       .decrease_cooldown = 1000ms,
       .clean_time_before_increase = 4000ms,
     };
+  }
+
+  int capped_bitrate_kbps(int requested_kbps, int max_bitrate_kbps) {
+    return max_bitrate_kbps > 0 ? std::min(requested_kbps, max_bitrate_kbps) : requested_kbps;
   }
 
   std::uint32_t frame_fec_status_t::lost_data_packets() const {
@@ -139,6 +149,7 @@ namespace adaptive_bitrate {
       _max_bitrate_kbps {std::max(max_bitrate_kbps, 0)},
       _min_bitrate_kbps {min_bitrate_for(_profile, _max_bitrate_kbps)},
       _current_bitrate_kbps {_max_bitrate_kbps},
+      _started {now},
       _window_start {now},
       _last_congestion {now},
       _last_decrease {now} {
@@ -172,15 +183,22 @@ namespace adaptive_bitrate {
 
   void controller_t::on_frame_fec_status(const frame_fec_status_t &status) {
     std::scoped_lock lock {_mutex};
-    _window_lost += status.lost_data_packets();
+    // Reed-Solomon rebuilds either every missing data packet of a block or none of them
     if (status.unrecoverable()) {
+      _window_unrecovered += status.lost_data_packets();
       ++_window_fec_frame_losses;
+    } else {
+      _window_recovered += status.lost_data_packets();
     }
   }
 
-  void controller_t::on_frame_loss() {
+  void controller_t::on_frame_loss(clock::time_point now) {
     std::scoped_lock lock {_mutex};
-    ++_window_reported_frame_losses;
+    if (now - _started < _profile.frame_request_startup_grace) {
+      ++_window_ignored_frame_requests;
+      return;
+    }
+    ++_window_frame_requests;
   }
 
   std::optional<window_report_t> controller_t::update(clock::time_point now) {
@@ -193,21 +211,47 @@ namespace adaptive_bitrate {
       return std::nullopt;
     }
 
+    const auto ratio = [this](std::uint64_t packets) {
+      return _window_sent > 0 ? static_cast<double>(packets) / static_cast<double>(_window_sent) : 0.0;
+    };
+
+    // A lone IDR or invalidation request can come from a decoder reset, so it waits one window for
+    // another request before counting as a lost frame.
+    int counted_requests = 0;
+    if (_window_frame_requests > 0 && _window_frame_requests + _carried_frame_requests >= _profile.frame_requests_in_a_row) {
+      counted_requests = _window_frame_requests + _carried_frame_requests;
+      _carried_frame_requests = 0;
+    } else {
+      _carried_frame_requests = _window_frame_requests;
+    }
+
     window_report_t report {
       .data_packets_sent = _window_sent,
-      .data_packets_lost = _window_lost,
-      .loss_ratio = _window_sent > 0 ? static_cast<double>(_window_lost) / static_cast<double>(_window_sent) : 0.0,
+      .data_packets_lost = _window_recovered + _window_unrecovered,
+      .data_packets_recovered = _window_recovered,
+      .data_packets_unrecovered = _window_unrecovered,
+      .loss_ratio = ratio(_window_recovered + _window_unrecovered),
+      .recovered_loss_ratio = ratio(_window_recovered),
+      .unrecovered_loss_ratio = ratio(_window_unrecovered),
+      .fec_frame_losses = _window_fec_frame_losses,
+      .frame_requests = _window_frame_requests,
+      .ignored_frame_requests = _window_ignored_frame_requests,
+      .counted_frame_requests = counted_requests,
       // Moonlight reports a dropped frame both as an FEC status and as a reference frame invalidation,
       // so take the larger count instead of adding them up.
-      .frame_losses = std::max(_window_fec_frame_losses, _window_reported_frame_losses),
+      .frame_losses = std::max(_window_fec_frame_losses, counted_requests),
+      .recovered_loss_congestion = false,
+      .unrecovered_loss_congestion = false,
+      .frame_loss_congestion = false,
       .congested = false,
       .previous_bitrate_kbps = _current_bitrate_kbps,
       .bitrate_kbps = _current_bitrate_kbps,
     };
 
-    const bool loss_congestion = report.data_packets_sent > 0 && report.loss_ratio >= _profile.loss_threshold;
-    const bool frame_congestion = report.frame_losses >= _profile.frame_loss_threshold;
-    report.congested = loss_congestion || frame_congestion;
+    report.recovered_loss_congestion = _window_sent > 0 && report.recovered_loss_ratio >= _profile.recovered_loss_threshold;
+    report.unrecovered_loss_congestion = _window_sent > 0 && report.unrecovered_loss_ratio >= _profile.loss_threshold;
+    report.frame_loss_congestion = report.frame_losses >= _profile.frame_loss_threshold;
+    report.congested = report.recovered_loss_congestion || report.unrecovered_loss_congestion || report.frame_loss_congestion;
 
     if (report.congested) {
       _last_congestion = now;
@@ -226,9 +270,11 @@ namespace adaptive_bitrate {
 
     _window_start = now;
     _window_sent = 0;
-    _window_lost = 0;
+    _window_recovered = 0;
+    _window_unrecovered = 0;
     _window_fec_frame_losses = 0;
-    _window_reported_frame_losses = 0;
+    _window_frame_requests = 0;
+    _window_ignored_frame_requests = 0;
 
     return report;
   }

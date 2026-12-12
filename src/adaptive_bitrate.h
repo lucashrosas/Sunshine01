@@ -48,8 +48,11 @@ namespace adaptive_bitrate {
    * @brief Tuning values that decide when and how much the bitrate changes.
    */
   struct profile_t {
-    double loss_threshold;  ///< Fraction of video data packets lost in one window that counts as congestion.
+    double loss_threshold;  ///< Fraction of video data packets lost in unrecoverable FEC blocks in one window that counts as congestion.
+    double recovered_loss_threshold;  ///< Fraction of video data packets lost but rebuilt by FEC in one window that counts as congestion.
     int frame_loss_threshold;  ///< Unrecoverable frames in one window that count as congestion.
+    int frame_requests_in_a_row;  ///< IDR or reference frame invalidation requests, in one window or two consecutive ones, needed before they count as lost frames.
+    std::chrono::milliseconds frame_request_startup_grace;  ///< Time after the stream starts during which IDR and invalidation requests are ignored.
     double decrease_factor;  ///< Multiplier applied to the current bitrate when congestion is detected.
     double increase_step;  ///< Fraction of the maximum bitrate added after a clean period.
     double min_fraction;  ///< Lowest bitrate allowed, as a fraction of the maximum bitrate.
@@ -65,6 +68,17 @@ namespace adaptive_bitrate {
    * @return Profile used for the mode. The Wi-Fi profile is returned for `mode_e::disabled`.
    */
   profile_t profile_for(mode_e mode);
+
+  /**
+   * @brief Apply the `max_bitrate` setting to the bitrate the client asked for.
+   *
+   * The encoders and the adaptive bitrate controller both use this, so they start from the same bitrate.
+   *
+   * @param requested_kbps Bitrate the client asked for, in kbps.
+   * @param max_bitrate_kbps Configured `max_bitrate` in kbps, or zero or less for no limit.
+   * @return Bitrate the encoder should start with, in kbps.
+   */
+  int capped_bitrate_kbps(int requested_kbps, int max_bitrate_kbps);
 
   /**
    * @brief Per-frame forward error correction status reported by Moonlight.
@@ -118,9 +132,20 @@ namespace adaptive_bitrate {
    */
   struct window_report_t {
     std::uint64_t data_packets_sent;  ///< Video data packets sent during the window.
-    std::uint64_t data_packets_lost;  ///< Video data packets the client reported missing during the window.
-    double loss_ratio;  ///< Lost divided by sent, or zero when nothing was sent.
-    int frame_losses;  ///< Unrecoverable frames reported during the window.
+    std::uint64_t data_packets_lost;  ///< Video data packets the client reported missing during the window, recovered or not.
+    std::uint64_t data_packets_recovered;  ///< Missing video data packets the client rebuilt from FEC parity.
+    std::uint64_t data_packets_unrecovered;  ///< Missing video data packets in FEC blocks the client couldn't rebuild.
+    double loss_ratio;  ///< All lost packets divided by sent, or zero when nothing was sent.
+    double recovered_loss_ratio;  ///< Recovered packets divided by sent, or zero when nothing was sent.
+    double unrecovered_loss_ratio;  ///< Unrecovered packets divided by sent, or zero when nothing was sent.
+    int fec_frame_losses;  ///< Frames with an unrecoverable FEC block reported during the window.
+    int frame_requests;  ///< IDR and reference frame invalidation requests received during the window after the startup grace.
+    int ignored_frame_requests;  ///< IDR and reference frame invalidation requests ignored during the startup grace.
+    int counted_frame_requests;  ///< Requests counted as lost frames, because enough of them arrived in a row.
+    int frame_losses;  ///< Lost frames used for the decision: the larger of `fec_frame_losses` and `counted_frame_requests`.
+    bool recovered_loss_congestion;  ///< Whether recovered packet loss reached its threshold.
+    bool unrecovered_loss_congestion;  ///< Whether unrecovered packet loss reached its threshold.
+    bool frame_loss_congestion;  ///< Whether lost frames reached their threshold.
     bool congested;  ///< Whether the window counted as congestion.
     int previous_bitrate_kbps;  ///< Bitrate before the window was evaluated.
     int bitrate_kbps;  ///< Bitrate after the window was evaluated.
@@ -203,9 +228,14 @@ namespace adaptive_bitrate {
     void on_frame_fec_status(const frame_fec_status_t &status);
 
     /**
-     * @brief Record a lost frame reported without FEC details, such as a reference frame invalidation.
+     * @brief Record an IDR or reference frame invalidation request from the client.
+     *
+     * One request alone doesn't count as congestion, because the client also asks for an IDR frame
+     * when its decoder resets. Requests during the startup grace are ignored.
+     *
+     * @param now Time the request arrived.
      */
-    void on_frame_loss();
+    void on_frame_loss(clock::time_point now);
 
     /**
      * @brief Evaluate the current window when it has finished.
@@ -223,15 +253,19 @@ namespace adaptive_bitrate {
 
     mutable std::mutex _mutex;  ///< Guards the state below, shared by the control and video threads.
     int _current_bitrate_kbps;  ///< Bitrate the encoder should use now.
+    const clock::time_point _started;  ///< Time the stream started, for the startup grace.
     clock::time_point _window_start;  ///< Start of the running evaluation window.
     clock::time_point _last_congestion;  ///< End of the last window that counted as congestion.
     clock::time_point _last_decrease;  ///< Time of the last decrease.
     bool _decreased_once = false;  ///< Whether a decrease has happened, so the first one skips the cooldown.
 
     std::uint64_t _window_sent = 0;  ///< Data packets sent in the running window.
-    std::uint64_t _window_lost = 0;  ///< Data packets reported lost in the running window.
+    std::uint64_t _window_recovered = 0;  ///< Lost data packets rebuilt by FEC in the running window.
+    std::uint64_t _window_unrecovered = 0;  ///< Lost data packets in unrecoverable FEC blocks in the running window.
     int _window_fec_frame_losses = 0;  ///< Unrecoverable frames reported through FEC status in the running window.
-    int _window_reported_frame_losses = 0;  ///< Frame losses reported without FEC details in the running window.
+    int _window_frame_requests = 0;  ///< IDR and invalidation requests in the running window, after the startup grace.
+    int _window_ignored_frame_requests = 0;  ///< IDR and invalidation requests ignored in the running window during the startup grace.
+    int _carried_frame_requests = 0;  ///< Requests from the previous window that didn't count yet and wait for another one.
   };
 
 }  // namespace adaptive_bitrate

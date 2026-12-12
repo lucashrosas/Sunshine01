@@ -11,6 +11,8 @@
 #include <future>
 #include <optional>
 #include <queue>
+#include <sstream>
+#include <string>
 #include <utility>
 
 // lib includes
@@ -1232,21 +1234,50 @@ namespace stream {
       return;
     }
 
-    auto loss_percent = stat_trackers::two_digits_after_decimal();
+    // One line with everything the decision used, so a log shows why the bitrate moved or held.
+    auto details = [&report]() {
+      const auto percent_of = [](double ratio) {
+        auto format = stat_trackers::two_digits_after_decimal();
+        return (format % (ratio * 100.0)).str();
+      };
+      std::string reasons;
+      if (report->recovered_loss_congestion) {
+        reasons += "recovered loss "s;
+      }
+      if (report->unrecovered_loss_congestion) {
+        reasons += "unrecovered loss "s;
+      }
+      if (report->frame_loss_congestion) {
+        reasons += "lost frames "s;
+      }
+      if (!reasons.empty()) {
+        reasons.pop_back();
+      }
+
+      std::ostringstream out;
+      out << (report->congested ? "congestion: "s + reasons : "clean network"s)
+          << ", sent "sv << report->data_packets_sent
+          << ", recovered by FEC "sv << report->data_packets_recovered << " = "sv << percent_of(report->recovered_loss_ratio) << '%'
+          << ", unrecovered "sv << report->data_packets_unrecovered << " = "sv << percent_of(report->unrecovered_loss_ratio) << '%'
+          << ", frames lost "sv << report->frame_losses << " (FEC "sv << report->fec_frame_losses
+          << ", IDR/RFI requests "sv << report->frame_requests << " counted "sv << report->counted_frame_requests;
+      if (report->ignored_frame_requests > 0) {
+        out << ", ignored at startup "sv << report->ignored_frame_requests;
+      }
+      out << ')';
+      return out.str();
+    };
+
     if (report->changed()) {
       BOOST_LOG(info)
         << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: "sv
-        << report->previous_bitrate_kbps << " -> "sv << report->bitrate_kbps << " kbps ("sv
-        << (report->congested ? "congestion"sv : "clean network"sv)
-        << ", sent "sv << report->data_packets_sent << ", lost "sv << report->data_packets_lost
-        << " = "sv << (loss_percent % (report->loss_ratio * 100.0)).str() << "%, frames lost "sv << report->frame_losses << ')';
+        << report->previous_bitrate_kbps << " -> "sv << report->bitrate_kbps << " kbps ("sv << details() << ')';
       session->video.dynamic_bitrate_events->raise(report->bitrate_kbps);
-      latency_log::record_event("bitrate_change", "\"from_kbps\":" + std::to_string(report->previous_bitrate_kbps) + ",\"to_kbps\":" + std::to_string(report->bitrate_kbps) + ",\"congested\":" + (report->congested ? "true" : "false") + ",\"packets_sent\":" + std::to_string(report->data_packets_sent) + ",\"packets_lost\":" + std::to_string(report->data_packets_lost));
-    } else if (report->congested || report->data_packets_lost > 0) {
+      latency_log::record_event("bitrate_change", "\"from_kbps\":" + std::to_string(report->previous_bitrate_kbps) + ",\"to_kbps\":" + std::to_string(report->bitrate_kbps) + ",\"congested\":" + (report->congested ? "true" : "false") + ",\"packets_sent\":" + std::to_string(report->data_packets_sent) + ",\"packets_lost\":" + std::to_string(report->data_packets_lost) + ",\"packets_recovered\":" + std::to_string(report->data_packets_recovered) + ",\"packets_unrecovered\":" + std::to_string(report->data_packets_unrecovered) + ",\"frames_lost\":" + std::to_string(report->frame_losses));
+    } else if (report->congested || report->data_packets_lost > 0 || report->frame_requests > 0 || report->ignored_frame_requests > 0) {
       BOOST_LOG(debug)
         << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: holding "sv
-        << report->bitrate_kbps << " kbps (sent "sv << report->data_packets_sent << ", lost "sv << report->data_packets_lost
-        << " = "sv << (loss_percent % (report->loss_ratio * 100.0)).str() << "%, frames lost "sv << report->frame_losses << ')';
+        << report->bitrate_kbps << " kbps ("sv << details() << ')';
     } else {
       BOOST_LOG(verbose)
         << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: "sv
@@ -1387,7 +1418,7 @@ namespace stream {
       latency_log::record_event("idr_request");
 
       if (session->video.adaptive_bitrate) {
-        session->video.adaptive_bitrate->on_frame_loss();
+        session->video.adaptive_bitrate->on_frame_loss(std::chrono::steady_clock::now());
       }
 
       session->video.idr_events->raise(true);
@@ -1405,7 +1436,7 @@ namespace stream {
       latency_log::record_event("rfi_request", "\"first\":" + std::to_string(firstFrame) + ",\"last\":" + std::to_string(lastFrame));
 
       if (session->video.adaptive_bitrate) {
-        session->video.adaptive_bitrate->on_frame_loss();
+        session->video.adaptive_bitrate->on_frame_loss(std::chrono::steady_clock::now());
       }
 
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
@@ -2724,10 +2755,8 @@ namespace stream {
       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
       session->video.dynamic_bitrate_events = mail->event<int>(mail::dynamic_bitrate);
       if (config::stream.adaptive_bitrate != adaptive_bitrate::mode_e::disabled) {
-        auto ceiling_kbps = config.monitor.bitrate;
-        if (config::video.max_bitrate > 0) {
-          ceiling_kbps = std::min(ceiling_kbps, config::video.max_bitrate);
-        }
+        // Same starting bitrate the encoder uses, so both begin from one value.
+        const auto ceiling_kbps = adaptive_bitrate::capped_bitrate_kbps(config.monitor.bitrate, config::video.max_bitrate);
         session->video.adaptive_bitrate = std::make_unique<adaptive_bitrate::controller_t>(
           config::stream.adaptive_bitrate,
           ceiling_kbps,
