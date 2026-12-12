@@ -2016,6 +2016,58 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
 
 ## Config Files
 
+### latency_log
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sunshine01: write a per-frame latency timeline and a session event log for every stream.
+            Each session gets a folder `latency_logs/<YYYYMMDD-HHMMSS>_<session id>/` next to `sunshine.log` with
+            `session.json`, `host_frames.csv` (present, capture, convert, encode and send times of every frame) and
+            `host_events.jsonl` (input received and injected, IDR and reference-frame invalidation requests, client
+            loss reports, bitrate changes, clock-sync exchanges). Every 10 seconds a summary with p50/p95/max per stage
+            is written to the log at the info level.
+            @tip{Join the host files with the Moonlight01 files using `tools/latency/join_logs.py`.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            latency_log = disabled
+            @endcode</td>
+    </tr>
+</table>
+
+### latency_log_keep
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            How many session folders to keep under `latency_logs`. Older ones are deleted when a new session starts.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            10
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            latency_log_keep = 30
+            @endcode</td>
+    </tr>
+</table>
+
 ### file_apps
 
 <table>

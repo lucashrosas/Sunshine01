@@ -577,7 +577,8 @@ namespace platf {
     std::int32_t pixel_pitch {};  ///< Bytes per pixel in the image buffer.
     std::int32_t row_pitch {};  ///< Bytes between consecutive image rows.
 
-    std::optional<std::chrono::steady_clock::time_point> frame_timestamp;  ///< Capture timestamp associated with the frame.
+    std::optional<std::chrono::steady_clock::time_point> frame_timestamp;  ///< Capture timestamp associated with the frame (when Sunshine acquired it).
+    std::optional<std::chrono::steady_clock::time_point> present_timestamp;  ///< When Windows presented the frame (from the QPC value DXGI/WGC report), if known.
 
     /**
      * @brief Destroy the image.

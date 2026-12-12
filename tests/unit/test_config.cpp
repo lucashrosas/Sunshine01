@@ -257,6 +257,22 @@ TEST_F(ConfigPersistenceTest, ParsesAdaptiveBitrateOption) {
 }
 
 /**
+ * @brief Verify the Sunshine01 latency log options parse and clamp.
+ */
+TEST_F(ConfigPersistenceTest, ParsesLatencyLogOptions) {
+  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
+
+  config::apply_config_for_test("latency_log = disabled\nlatency_log_keep = 25\n");
+  EXPECT_FALSE(config::stream.latency_log);
+  EXPECT_EQ(config::stream.latency_log_keep, 25);
+
+  config::apply_config_for_test("latency_log = enabled\n");
+  EXPECT_TRUE(config::stream.latency_log);
+}
+
+/**
  * @brief Verify mixed-case boolean values update configuration correctly.
  */
 TEST_F(ConfigPersistenceTest, ParsesBooleanOptionsCaseInsensitively) {

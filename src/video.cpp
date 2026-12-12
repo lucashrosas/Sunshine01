@@ -31,6 +31,7 @@ extern "C" {
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
+#include "latency_log.h"
 #include "logging.h"
 #include "nvenc/nvenc_encoder.h"
 #include "platform/common.h"
@@ -2156,6 +2157,14 @@ namespace video {
   }
 
   /**
+   * @brief Sunshine01: stage times of the frame about to be encoded on this thread.
+   *
+   * The encode loop fills it right before calling encode(); encode_nvenc() consumes it
+   * synchronously on the same thread, so no locking is needed.
+   */
+  thread_local frame_stage_times_t pending_stage_times;
+
+  /**
    * @brief Encode one frame through NVENC and queue the resulting packet.
    *
    * @param frame_nr Monotonic frame index assigned by the video pipeline.
@@ -2166,7 +2175,11 @@ namespace video {
    * @return 0 when packets are queued; nonzero when NVENC encoding fails.
    */
   int encode_nvenc(int64_t frame_nr, nvenc_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+    // Sunshine01: take the stage times the encode loop collected for this frame and add the encode span.
+    auto stage_times = std::exchange(pending_stage_times, frame_stage_times_t {});
+    stage_times.encode_start = std::chrono::steady_clock::now();
     auto encoded_frame = session.encode_frame(frame_nr);
+    stage_times.encode_end = std::chrono::steady_clock::now();
     if (encoded_frame.data.empty()) {
       BOOST_LOG(error) << "NvENC returned empty packet";
       return -1;
@@ -2180,6 +2193,7 @@ namespace video {
     packet->channel_data = channel_data;
     packet->after_ref_frame_invalidation = encoded_frame.after_ref_frame_invalidation;
     packet->frame_timestamp = frame_timestamp;
+    packet->stage_times = stage_times;
     packets->raise(std::move(packet));
 
     return 0;
@@ -2832,15 +2846,20 @@ namespace video {
       }
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+      frame_stage_times_t stage_times;
 
       // Encode at a minimum FPS to avoid image quality issues with static content
       if (!requested_idr_frame || images->peek()) {
         if (auto img = images->pop(max_frametime)) {
+          stage_times.dequeue = std::chrono::steady_clock::now();
           frame_timestamp = img->frame_timestamp;
+          stage_times.capture = img->frame_timestamp;
+          stage_times.present = img->present_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
             return;
           }
+          stage_times.convert_end = std::chrono::steady_clock::now();
         } else if (!images->running()) {
           break;
         }
@@ -2860,8 +2879,10 @@ namespace video {
         break;
       }
 
+      pending_stage_times = stage_times;
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
+        latency_log::record_event("encode_error", "\"frame\":" + std::to_string(frame_nr - 1));
         return;
       }
 
@@ -3142,9 +3163,13 @@ namespace video {
           }
 
           std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+          frame_stage_times_t stage_times;
           if (captured_image) {
             frame_timestamp = captured_image->frame_timestamp;
+            stage_times.capture = captured_image->frame_timestamp;
+            stage_times.present = captured_image->present_timestamp;
           }
+          pending_stage_times = stage_times;
 
           if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp)) {
             BOOST_LOG(error) << "Could not encode video packet"sv;

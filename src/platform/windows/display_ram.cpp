@@ -262,9 +262,14 @@ namespace platf::dxgi {
     }
 
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+    std::optional<std::chrono::steady_clock::time_point> present_timestamp;
     if (auto qpc_displayed = std::max(frame_info.LastPresentTime.QuadPart, frame_info.LastMouseUpdateTime.QuadPart)) {
-      // Translate QueryPerformanceCounter() value to steady_clock time point
-      frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), qpc_displayed);
+      // Sunshine01: frame_timestamp keeps the acquire time, which is what pacing and RTP
+      // timestamps effectively used before the QPC conversion fix. The real present time
+      // goes to present_timestamp for latency measurement.
+      const auto now = std::chrono::steady_clock::now();
+      frame_timestamp = now;
+      present_timestamp = now - qpc_time_difference(qpc_counter(), qpc_displayed);
     }
 
     if (frame_info.PointerShapeBufferSize > 0) {
@@ -384,6 +389,7 @@ namespace platf::dxgi {
 
     if (img) {
       img->frame_timestamp = frame_timestamp;
+      img->present_timestamp = present_timestamp;
     }
 
     return capture_e::ok;

@@ -193,5 +193,20 @@ const effectivePort = computed(() => Number(config.value?.port ?? defaultMoonlig
       <div class="form-text">{{ $t('config.adaptive_bitrate_desc') }}</div>
     </div>
 
+    <!-- Latency Log (Sunshine01) -->
+    <Checkbox class="mb-3"
+              id="latency_log"
+              locale-prefix="config"
+              v-model="config.latency_log"
+              default="true"
+    ></Checkbox>
+
+    <!-- Latency Log sessions to keep -->
+    <div class="mb-3">
+      <label for="latency_log_keep" class="form-label">{{ $t('config.latency_log_keep') }}</label>
+      <input type="number" min="1" max="1000" class="form-control" id="latency_log_keep" placeholder="10" v-model="config.latency_log_keep" />
+      <div class="form-text">{{ $t('config.latency_log_keep_desc') }}</div>
+    </div>
+
   </div>
 </template>

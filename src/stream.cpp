@@ -27,6 +27,7 @@
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
+#include "latency_log.h"
 #include "logging.h"
 #include "network.h"
 #include "platform/common.h"
@@ -1240,6 +1241,7 @@ namespace stream {
         << ", sent "sv << report->data_packets_sent << ", lost "sv << report->data_packets_lost
         << " = "sv << (loss_percent % (report->loss_ratio * 100.0)).str() << "%, frames lost "sv << report->frame_losses << ')';
       session->video.dynamic_bitrate_events->raise(report->bitrate_kbps);
+      latency_log::record_event("bitrate_change", "\"from_kbps\":" + std::to_string(report->previous_bitrate_kbps) + ",\"to_kbps\":" + std::to_string(report->bitrate_kbps) + ",\"congested\":" + (report->congested ? "true" : "false") + ",\"packets_sent\":" + std::to_string(report->data_packets_sent) + ",\"packets_lost\":" + std::to_string(report->data_packets_lost));
     } else if (report->congested || report->data_packets_lost > 0) {
       BOOST_LOG(debug)
         << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: holding "sv
@@ -1250,6 +1252,65 @@ namespace stream {
         << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: "sv
         << report->bitrate_kbps << " kbps, clean window ("sv << report->data_packets_sent << " packets sent)"sv;
     }
+  }
+
+  /**
+   * @brief Sunshine01: control message carrying the clock-sync reply.
+   */
+  struct control_time_sync_reply_t {
+    control_header_v2 header;  ///< Control message header preceding this payload.
+    latency_log::time_sync_reply_t reply;  ///< Clock-sync reply body.
+  };
+
+  /**
+   * @brief Sunshine01: answer a clock-sync request from Moonlight01 (control type 0x5510).
+   *
+   * The client sends its clock (t1). We answer with when we got it (t2) and when we reply (t3),
+   * both on the latency-log session clock, plus the log session id. The client notes when the reply
+   * arrives (t4); join_logs.py then gets the clock offset and round trip from the four values.
+   * Stock Moonlight never sends this message, so nothing changes for it.
+   *
+   * @param session Session that sent the request.
+   * @param payload Request payload (after the control header).
+   */
+  static void handle_time_sync_request(session_t *session, const std::string_view &payload) {
+    const auto host_receive_us = latency_log::to_session_us(std::chrono::steady_clock::now());
+    if (payload.size() < sizeof(latency_log::time_sync_request_t)) {
+      BOOST_LOG(debug) << "Clock sync: request too short ("sv << payload.size() << " bytes)"sv;
+      return;
+    }
+    latency_log::time_sync_request_t request;
+    std::memcpy(&request, payload.data(), sizeof(request));
+    if (request.magic != latency_log::TIME_SYNC_MAGIC) {
+      BOOST_LOG(debug) << "Clock sync: ignoring message with unknown magic"sv;
+      return;
+    }
+    if (!session->control.peer) {
+      return;
+    }
+
+    control_time_sync_reply_t plaintext {};
+    plaintext.header.type = latency_log::TIME_SYNC_TYPE;
+    plaintext.header.payloadLength = sizeof(latency_log::time_sync_reply_t);
+    plaintext.reply.magic = latency_log::TIME_SYNC_MAGIC;
+    plaintext.reply.sequence = request.sequence;
+    plaintext.reply.client_send_us = request.client_send_us;
+    plaintext.reply.host_receive_us = host_receive_us;
+    const auto id = latency_log::session_id();
+    std::memcpy(plaintext.reply.session_id, id.data(), std::min(id.size(), sizeof(plaintext.reply.session_id)));
+
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
+      encrypted_payload;
+
+    plaintext.reply.host_send_us = latency_log::to_session_us(std::chrono::steady_clock::now());
+    auto reply_payload = encode_control(session, util::view(plaintext), encrypted_payload);
+    if (session->broadcast_ref->control_server.send(reply_payload, session->control.peer)) {
+      BOOST_LOG(debug) << "Clock sync: could not send reply "sv << request.sequence;
+      return;
+    }
+
+    BOOST_LOG(verbose) << "Clock sync: reply "sv << request.sequence << " t2="sv << plaintext.reply.host_receive_us << " t3="sv << plaintext.reply.host_send_us;
+    latency_log::record_event("time_sync", "\"seq\":" + std::to_string(request.sequence) + ",\"client_send_us\":" + std::to_string(request.client_send_us) + ",\"host_receive_us\":" + std::to_string(plaintext.reply.host_receive_us) + ",\"host_send_us\":" + std::to_string(plaintext.reply.host_send_us));
   }
 
   /**
@@ -1265,11 +1326,20 @@ namespace stream {
       update_adaptive_bitrate(session);
     });
 
+    server->map(latency_log::TIME_SYNC_TYPE, [](session_t *session, const std::string_view &payload) {
+      handle_time_sync_request(session, payload);
+    });
+
     server->map(FRAME_FEC_STATUS_TYPE, [](session_t *session, const std::string_view &payload) {
       auto status = adaptive_bitrate::parse_frame_fec_status(payload);
       if (!status) {
         BOOST_LOG(debug) << "type [FRAME_FEC_STATUS] payload too short: "sv << payload.size() << " bytes"sv;
         return;
+      }
+
+      // Sunshine01 latency log: keep the blocks where the client missed packets (clean ones would flood the file).
+      if (status->received_data_packets < status->total_data_packets || status->unrecoverable()) {
+        latency_log::record_event("client_fec", "\"frame\":" + std::to_string(status->frame_index) + ",\"block\":" + std::to_string((int) status->multi_fec_block_index) + ",\"blocks\":" + std::to_string((int) status->multi_fec_block_count) + ",\"data_received\":" + std::to_string(status->received_data_packets) + ",\"data_total\":" + std::to_string(status->total_data_packets) + ",\"parity_received\":" + std::to_string(status->received_parity_packets) + ",\"parity_total\":" + std::to_string(status->total_parity_packets) + ",\"fec_pct\":" + std::to_string((int) status->fec_percentage) + ",\"unrecoverable\":" + (status->unrecoverable() ? "true" : "false"));
       }
 
       BOOST_LOG(verbose)
@@ -1308,10 +1378,13 @@ namespace stream {
         << "time in milli since last report [" << t.count() << ']' << std::endl
         << "last good frame [" << lastGoodFrame << ']' << std::endl
         << "---end stats---";
+
+      latency_log::record_event("client_loss_stats", "\"lost\":" + std::to_string(count) + ",\"window_ms\":" + std::to_string(t.count()) + ",\"last_good_frame\":" + std::to_string(lastGoodFrame));
     });
 
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
+      latency_log::record_event("idr_request");
 
       if (session->video.adaptive_bitrate) {
         session->video.adaptive_bitrate->on_frame_loss();
@@ -1329,6 +1402,7 @@ namespace stream {
         << "type [IDX_INVALIDATE_REF_FRAMES]"sv << std::endl
         << "firstFrame [" << firstFrame << ']' << std::endl
         << "lastFrame [" << lastFrame << ']';
+      latency_log::record_event("rfi_request", "\"first\":" + std::to_string(firstFrame) + ",\"last\":" + std::to_string(lastFrame));
 
       if (session->video.adaptive_bitrate) {
         session->video.adaptive_bitrate->on_frame_loss();
@@ -1791,6 +1865,23 @@ namespace stream {
 
       frame_network_latency_logger.first_point_now();
 
+      // Sunshine01 latency log: this frame's row, completed below as packetization and sending happen.
+      latency_log::frame_row_t timeline_row;
+      const bool timeline_on = latency_log::active();
+      if (timeline_on) {
+        timeline_row.send_start = std::chrono::steady_clock::now();
+        timeline_row.frame = packet->frame_index();
+        timeline_row.type = packet->is_idr() ? 'I' : packet->after_ref_frame_invalidation ? 'R' :
+                                                                                            'P';
+        timeline_row.bytes = packet->data_size();
+        timeline_row.present = packet->stage_times.present;
+        timeline_row.capture = packet->stage_times.capture ? packet->stage_times.capture : packet->frame_timestamp;
+        timeline_row.dequeue = packet->stage_times.dequeue;
+        timeline_row.convert_end = packet->stage_times.convert_end;
+        timeline_row.encode_start = packet->stage_times.encode_start;
+        timeline_row.encode_end = packet->stage_times.encode_end;
+      }
+
       auto *session = packet->channel_data;
       auto lowseq = session->video.lowseq;
 
@@ -1827,8 +1918,19 @@ namespace stream {
           return (uint16_t) std::clamp<decltype(duration_us)>((duration_us + 50) / 100, 0, std::numeric_limits<uint16_t>::max());
         };
 
-        uint16_t latency = duration_to_latency(std::chrono::steady_clock::now() - *packet->frame_timestamp);
+        // Sunshine01: report host latency from the moment Windows presented the frame when we know it
+        // (after the QPC fix this is real), otherwise from when Sunshine acquired it, as before.
+        // A present time older than 1 s (static screen, stale value) or in the future is ignored.
+        auto latency_start = *packet->frame_timestamp;
+        if (const auto &present = packet->stage_times.present; present) {
+          const auto age = std::chrono::steady_clock::now() - *present;
+          if (age >= std::chrono::steady_clock::duration::zero() && age < 1s && *present <= latency_start) {
+            latency_start = *present;
+          }
+        }
+        uint16_t latency = duration_to_latency(std::chrono::steady_clock::now() - latency_start);
         frame_header.frame_processing_latency = latency;
+        timeline_row.latency_field_100us = latency;
         frame_processing_latency_logger.collect_and_log(latency / 10.);
       } else {
         frame_header.frame_processing_latency = 0;
@@ -1859,6 +1961,9 @@ namespace stream {
         fecPercentage = 0;
         fec_blocks_needed = MAX_FEC_BLOCKS;
       }
+
+      timeline_row.fec_percentage = fecPercentage;
+      timeline_row.fec_blocks = (int) fec_blocks_needed;
 
       std::array<std::string_view, MAX_FEC_BLOCKS> fec_blocks;
       auto fec_blocks_begin = std::begin(fec_blocks);
@@ -1933,10 +2038,12 @@ namespace stream {
           if (session->video.adaptive_bitrate) {
             session->video.adaptive_bitrate->on_data_packets_sent(payload_packets);
           }
+          timeline_row.data_packets += (uint32_t) payload_packets;
 
           frame_fec_latency_logger.first_point_now();
           // If video encryption is enabled, we allocate space for the encryption header before each shard
           auto shards = fec::encode(current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+          timeline_row.total_packets += (uint32_t) shards.size();
           frame_fec_latency_logger.second_point_now_and_log();
 
           auto peer_address = session->video.peer.address();
@@ -2057,6 +2164,11 @@ namespace stream {
                                            ratecontrol_frame_packets_sent / ratecontrol_packets_in_1ms;
 
           frame_network_latency_logger.second_point_now_and_log();
+
+          if (timeline_on) {
+            timeline_row.send_end = std::chrono::steady_clock::now();
+            latency_log::record_frame(timeline_row);
+          }
 
           BOOST_LOG(verbose) << "Sent Frame seq ["sv << packet->frame_index() << "] pts ["sv << timestamp
                              << "] shards ["sv << shards.size() << "/"sv << shards.percentage << "%]"sv
@@ -2381,6 +2493,49 @@ namespace stream {
     // Enable local prioritization and QoS tagging on video traffic if requested by the client
     auto address = session->video.peer.address();
     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, config::stream.dscp_tagging && session->config.videoQosType != 0);
+
+    // Sunshine01: per-frame latency log for this session (config `latency_log`, on by default).
+    bool timeline_started = false;
+    if (config::stream.latency_log) {
+      latency_log::set_log_sink([](latency_log::level_e level, const std::string &message) {
+        switch (level) {
+          case latency_log::level_e::debug:
+            BOOST_LOG(debug) << message;
+            break;
+          case latency_log::level_e::info:
+            BOOST_LOG(info) << message;
+            break;
+          case latency_log::level_e::warning:
+            BOOST_LOG(warning) << message;
+            break;
+          case latency_log::level_e::error:
+            BOOST_LOG(error) << message;
+            break;
+        }
+      });
+      const auto &monitor = session->config.monitor;
+      latency_log::session_info_t info;
+      info.client_address = address.to_string();
+      info.width = monitor.width;
+      info.height = monitor.height;
+      info.framerate = monitor.framerate;
+      info.bitrate_kbps = monitor.bitrate;
+      info.codec = monitor.videoFormat == 0 ? "h264" : monitor.videoFormat == 1 ? "hevc" :
+                                                                                  "av1";
+      info.packet_size = session->config.packetsize;
+      info.fec_percentage = config::stream.fec_percentage;
+      info.slices_per_frame = monitor.slicesPerFrame;
+      info.adaptive_bitrate = std::string {adaptive_bitrate::to_string(config::stream.adaptive_bitrate)};
+      timeline_started = latency_log::start_session(std::filesystem::path {config::sunshine.log_file}.parent_path(), info, config::stream.latency_log_keep);
+      if (!timeline_started) {
+        BOOST_LOG(info) << "Latency log: not recording this session (another session is already being recorded or the folder could not be created)"sv;
+      }
+    }
+    auto timeline_guard = util::fail_guard([timeline_started]() {
+      if (timeline_started) {
+        latency_log::end_session();
+      }
+    });
 
     BOOST_LOG(debug) << "Start capturing Video"sv;
     video::capture(session->mail, session->config.monitor, session);

@@ -585,6 +585,20 @@ namespace video {
 #endif
 
   /**
+   * @brief Sunshine01: time of each host stage of one frame, for the latency log.
+   *
+   * Filled by the encoder thread (NVENC path) and completed by the broadcast thread.
+   */
+  struct frame_stage_times_t {
+    std::optional<std::chrono::steady_clock::time_point> present;  ///< Windows presented the frame.
+    std::optional<std::chrono::steady_clock::time_point> capture;  ///< Sunshine acquired the frame.
+    std::optional<std::chrono::steady_clock::time_point> dequeue;  ///< Encoder thread took the frame.
+    std::optional<std::chrono::steady_clock::time_point> convert_end;  ///< Color conversion finished.
+    std::optional<std::chrono::steady_clock::time_point> encode_start;  ///< Submitted to the encoder.
+    std::optional<std::chrono::steady_clock::time_point> encode_end;  ///< Bitstream ready.
+  };
+
+  /**
    * @brief Encoded packet wrapper used by the streaming pipeline.
    */
   struct packet_raw_t {
@@ -643,6 +657,7 @@ namespace video {
     stream::session_t *channel_data = nullptr;  ///< Stream session that receives this packet.
     bool after_ref_frame_invalidation = false;  ///< Whether the frame follows reference-frame invalidation.
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;  ///< Capture timestamp associated with the frame.
+    frame_stage_times_t stage_times;  ///< Sunshine01: host stage times for the latency log (NVENC path).
   };
 
   /**

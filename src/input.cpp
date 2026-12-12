@@ -32,6 +32,7 @@ extern "C" {
 #include "config.h"
 #include "globals.h"
 #include "input.h"
+#include "latency_log.h"
 #include "logging.h"
 #include "platform/common.h"
 #include "platform/virtualhid_input.h"
@@ -2184,6 +2185,8 @@ namespace input {
     // 'entry' backs the 'payload' pointer, so they must remain in scope together
     std::vector<uint8_t> entry;
     PNV_INPUT_HEADER payload;
+    latency_log::input_info_t timeline_input;
+    int timeline_batched = 0;
 
     // Lock the input queue while batching, but release it before sending
     // the input to the OS. This avoids potentially lengthy lock contention
@@ -2201,6 +2204,9 @@ namespace input {
       entry = input->input_queue.front();
       payload = (PNV_INPUT_HEADER) entry.data();
       input->input_queue.pop_front();
+      if (latency_log::active()) {
+        timeline_input = latency_log::describe_input(entry.data(), entry.size());
+      }
 
       // Try to batch with remaining items on the queue
       auto i = input->input_queue.begin();
@@ -2215,6 +2221,7 @@ namespace input {
         } else if (batch_result == batch_result_e::batched) {
           // Erase this entry since it was batched
           i = input->input_queue.erase(i);
+          ++timeline_batched;
         } else {
           // We couldn't batch this entry, but try to batch later entries.
           i++;
@@ -2278,6 +2285,11 @@ namespace input {
         passthrough(input, (PSS_CONTROLLER_BATTERY_PACKET) payload);
         break;
     }
+
+    // Sunshine01 latency log: the input is now in Windows' hands.
+    if (latency_log::active()) {
+      latency_log::record_input_injected(timeline_input, timeline_batched);
+    }
     return true;
   }
 
@@ -2324,6 +2336,9 @@ namespace input {
       }
       return;
     }
+
+    // Sunshine01 latency log: when the input packet arrived (matched to Moonlight01's send by hash).
+    latency_log::record_input_received(input_data.data(), input_data.size());
 
     bool schedule_task = false;
     {

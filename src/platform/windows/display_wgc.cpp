@@ -274,7 +274,10 @@ namespace platf::dxgi {
       return capture_status;
     }
 
-    auto frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), frame_qpc);
+    // Sunshine01: keep frame_timestamp as the acquire time (see display_vram.cpp DDA path)
+    // and record the corrected present time separately.
+    const auto frame_timestamp = std::chrono::steady_clock::now();
+    const auto present_timestamp = frame_timestamp - qpc_time_difference(qpc_counter(), frame_qpc);
     D3D11_TEXTURE2D_DESC desc;
     src->GetDesc(&desc);
 
@@ -345,6 +348,7 @@ namespace platf::dxgi {
 
     if (img) {
       img->frame_timestamp = frame_timestamp;
+      img->present_timestamp = present_timestamp;
     }
 
     return capture_e::ok;

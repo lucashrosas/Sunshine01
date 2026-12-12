@@ -80,7 +80,9 @@
       "ping_timeout": 10000,
       "packetsize": 0,
       "dscp_tagging": "enabled",
-      "adaptive_bitrate": "disabled"
+      "adaptive_bitrate": "disabled",
+      "latency_log": "enabled",
+      "latency_log_keep": 10
     }
   },
   {

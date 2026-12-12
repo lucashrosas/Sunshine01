@@ -59,6 +59,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/platform/permissions.h"
+#include "src/qpc_math.h"
 #include "src/utility.h"
 #include "utf_utils.h"
 
@@ -1803,10 +1804,10 @@ namespace platf {
       QueryPerformanceFrequency(&frequency);
       return frequency.QuadPart;
     };
-    if (static const double frequency = get_frequency(); frequency) {
-      return std::chrono::nanoseconds((int64_t) ((performance_counter1 - performance_counter2) * frequency / std::nano::den));
-    }
-    return {};
+    // Sunshine01: the old formula multiplied by the frequency (delta * freq / 1e9), which
+    // shrank every delta about 10^5 times. The correct conversion is delta * 1e9 / freq.
+    static const int64_t frequency = get_frequency();
+    return qpc_math::ticks_to_duration(performance_counter1, performance_counter2, frequency);
   }
 
   std::string get_host_name() {
