@@ -1980,6 +1980,10 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
             Lower the video bitrate while the client reports lost packets or frames, and raise it again in small steps
             once the network has been clean for a while, never above the bitrate the client asked for.
             The host uses the per-frame FEC reports and frame-loss requests that Moonlight already sends.
+            Packets that FEC rebuilt count against a higher limit than packets the client could not rebuild.
+            IDR and reference frame invalidation requests are ignored for the first 3 seconds of a stream, and
+            count only when two arrive within 1 second, because the client also sends them when its decoder resets.
+            The bitrate never goes above `max_bitrate` when that is set.
             @note{Only the native NVENC encoder can change bitrate while streaming. Other encoders keep the
             requested bitrate and log a warning.}
             @tip{Bitrate changes are logged at the info level with the packet loss that caused them.}
@@ -2004,13 +2008,13 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
     <tr>
         <td>wifi</td>
-        <td>react to 3% packet loss or one lost frame, go down to 25% of the requested bitrate, and wait 4 seconds
-            of clean network before raising it</td>
+        <td>react to 3% unrecoverable packet loss, 10% packet loss rebuilt by FEC or one lost frame, go down to 25%
+            of the requested bitrate, and wait 4 seconds of clean network before raising it</td>
     </tr>
     <tr>
         <td>wired</td>
-        <td>react to 6% packet loss or two lost frames, go down to 50% of the requested bitrate, and wait 2 seconds
-            of clean network before raising it</td>
+        <td>react to 6% unrecoverable packet loss, 15% packet loss rebuilt by FEC or two lost frames, go down to 50%
+            of the requested bitrate, and wait 2 seconds of clean network before raising it</td>
     </tr>
 </table>
 

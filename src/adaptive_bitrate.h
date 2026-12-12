@@ -48,14 +48,17 @@ namespace adaptive_bitrate {
    * @brief Tuning values that decide when and how much the bitrate changes.
    */
   struct profile_t {
-    double loss_threshold;  ///< Fraction of video data packets lost in one window that counts as congestion.
-    int frame_loss_threshold;  ///< Unrecoverable frames in one window that count as congestion.
+    double loss_threshold;  ///< Fraction of video data packets lost in FEC blocks the client could not rebuild, in one window, that counts as congestion.
+    double recovered_loss_threshold;  ///< Fraction of video data packets lost but rebuilt by FEC, in one window, that counts as congestion.
+    int frame_loss_threshold;  ///< Lost frames in one window that count as congestion.
     double decrease_factor;  ///< Multiplier applied to the current bitrate when congestion is detected.
     double increase_step;  ///< Fraction of the maximum bitrate added after a clean period.
     double min_fraction;  ///< Lowest bitrate allowed, as a fraction of the maximum bitrate.
     std::chrono::milliseconds window;  ///< Length of one evaluation window.
     std::chrono::milliseconds decrease_cooldown;  ///< Minimum time between two decreases.
     std::chrono::milliseconds clean_time_before_increase;  ///< Time without congestion required before each increase.
+    std::chrono::milliseconds startup_grace;  ///< Time after the stream starts during which IDR and reference frame invalidation requests are ignored.
+    std::chrono::milliseconds frame_loss_confirm_window;  ///< Longest gap between two IDR or invalidation requests for them to count as frame losses.
   };
 
   /**
@@ -101,6 +104,18 @@ namespace adaptive_bitrate {
   };
 
   /**
+   * @brief Get the bitrate the encoder starts a stream with.
+   *
+   * Applies the `max_bitrate` setting to the bitrate the client requested, the same way for every encoder,
+   * so the adaptive bitrate controller and the encoder start from the same value.
+   *
+   * @param requested_kbps Bitrate requested by the client.
+   * @param max_bitrate_kbps Configured `max_bitrate`, where zero or less means no limit.
+   * @return Requested bitrate, capped at `max_bitrate_kbps` when that is positive.
+   */
+  int starting_bitrate_kbps(int requested_kbps, int max_bitrate_kbps);
+
+  /**
    * @brief Size in bytes of the packed frame FEC status payload.
    */
   constexpr std::size_t FRAME_FEC_STATUS_SIZE = 21;
@@ -118,9 +133,14 @@ namespace adaptive_bitrate {
    */
   struct window_report_t {
     std::uint64_t data_packets_sent;  ///< Video data packets sent during the window.
-    std::uint64_t data_packets_lost;  ///< Video data packets the client reported missing during the window.
-    double loss_ratio;  ///< Lost divided by sent, or zero when nothing was sent.
-    int frame_losses;  ///< Unrecoverable frames reported during the window.
+    std::uint64_t data_packets_lost;  ///< Video data packets the client reported missing during the window, recovered or not.
+    double loss_ratio;  ///< All lost packets divided by sent, or zero when nothing was sent.
+    std::uint64_t recovered_packets_lost;  ///< Lost data packets in FEC blocks the client rebuilt.
+    double recovered_loss_ratio;  ///< Recovered lost packets divided by sent, or zero when nothing was sent.
+    std::uint64_t unrecoverable_packets_lost;  ///< Lost data packets in FEC blocks the client could not rebuild.
+    double unrecoverable_loss_ratio;  ///< Unrecoverable lost packets divided by sent, or zero when nothing was sent.
+    int frame_losses;  ///< Lost frames counted during the window.
+    int ignored_frame_loss_requests;  ///< IDR or invalidation requests not counted, because the stream had just started or no second request followed yet.
     bool congested;  ///< Whether the window counted as congestion.
     int previous_bitrate_kbps;  ///< Bitrate before the window was evaluated.
     int bitrate_kbps;  ///< Bitrate after the window was evaluated.
@@ -203,9 +223,15 @@ namespace adaptive_bitrate {
     void on_frame_fec_status(const frame_fec_status_t &status);
 
     /**
-     * @brief Record a lost frame reported without FEC details, such as a reference frame invalidation.
+     * @brief Record a lost frame reported without FEC details, such as an IDR request or a reference frame invalidation.
+     *
+     * The client also asks for an IDR frame for reasons that have nothing to do with the network, such as a decoder reset.
+     * So requests are ignored during the profile's startup grace, and a request counts only when another one
+     * arrives within the profile's confirmation window. The first request of such a pair then counts too.
+     *
+     * @param now Time the request arrived.
      */
-    void on_frame_loss();
+    void on_frame_loss(clock::time_point now);
 
     /**
      * @brief Evaluate the current window when it has finished.
@@ -221,6 +247,8 @@ namespace adaptive_bitrate {
     const int _max_bitrate_kbps;  ///< Bitrate ceiling in kbps.
     const int _min_bitrate_kbps;  ///< Bitrate floor in kbps.
 
+    const clock::time_point _stream_start;  ///< Time the stream started, for the startup grace.
+
     mutable std::mutex _mutex;  ///< Guards the state below, shared by the control and video threads.
     int _current_bitrate_kbps;  ///< Bitrate the encoder should use now.
     clock::time_point _window_start;  ///< Start of the running evaluation window.
@@ -229,9 +257,13 @@ namespace adaptive_bitrate {
     bool _decreased_once = false;  ///< Whether a decrease has happened, so the first one skips the cooldown.
 
     std::uint64_t _window_sent = 0;  ///< Data packets sent in the running window.
-    std::uint64_t _window_lost = 0;  ///< Data packets reported lost in the running window.
+    std::uint64_t _window_recovered_lost = 0;  ///< Data packets lost but rebuilt by FEC in the running window.
+    std::uint64_t _window_unrecoverable_lost = 0;  ///< Data packets lost in blocks FEC could not rebuild in the running window.
     int _window_fec_frame_losses = 0;  ///< Unrecoverable frames reported through FEC status in the running window.
-    int _window_reported_frame_losses = 0;  ///< Frame losses reported without FEC details in the running window.
+    int _window_reported_frame_losses = 0;  ///< Confirmed frame losses reported without FEC details in the running window.
+    int _window_ignored_frame_loss_requests = 0;  ///< IDR or invalidation requests not counted in the running window.
+    std::optional<clock::time_point> _last_frame_loss_request;  ///< Time of the last IDR or invalidation request after the startup grace.
+    bool _last_frame_loss_request_counted = false;  ///< Whether the last request was already counted as a frame loss.
   };
 
 }  // namespace adaptive_bitrate

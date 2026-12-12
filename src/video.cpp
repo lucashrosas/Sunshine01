@@ -26,6 +26,7 @@ extern "C" {
 }
 
 // local includes
+#include "adaptive_bitrate.h"
 #include "cbs.h"
 #include "config.h"
 #include "display_device.h"
@@ -2514,7 +2515,7 @@ namespace video {
         }
       }
 
-      auto bitrate = ((config::video.max_bitrate > 0) ? std::min(config.bitrate, config::video.max_bitrate) : config.bitrate) * 1000;
+      auto bitrate = adaptive_bitrate::starting_bitrate_kbps(config.bitrate, config::video.max_bitrate) * 1000;
       BOOST_LOG(info) << "Streaming bitrate is " << bitrate;
       ctx->rc_max_rate = bitrate;
       ctx->bit_rate = bitrate;
@@ -2659,7 +2660,15 @@ namespace video {
    * @return Constructed NVENC encode session object.
    */
   std::unique_ptr<nvenc_encode_session_t> make_nvenc_encode_session(const config_t &client_config, std::unique_ptr<platf::nvenc_encode_device_t> encode_device) {
-    if (!encode_device->init_encoder(client_config, encode_device->colorspace)) {
+    // Apply max_bitrate here too, as the FFmpeg and VideoToolbox encoders do, so NVENC starts at the same
+    // bitrate the adaptive bitrate controller uses as its ceiling.
+    auto nvenc_config = client_config;
+    nvenc_config.bitrate = adaptive_bitrate::starting_bitrate_kbps(client_config.bitrate, config::video.max_bitrate);
+    if (nvenc_config.bitrate != client_config.bitrate) {
+      BOOST_LOG(info) << "NvEnc: limiting requested bitrate "sv << client_config.bitrate << " kbps to max_bitrate "sv << nvenc_config.bitrate << " kbps"sv;
+    }
+
+    if (!encode_device->init_encoder(nvenc_config, encode_device->colorspace)) {
       return nullptr;
     }
 
@@ -2776,6 +2785,7 @@ namespace video {
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
     auto dynamic_bitrate_events = mail->event<int>(mail::dynamic_bitrate);
     bool warned_bitrate_unsupported = false;
+    const auto starting_bitrate_kbps = adaptive_bitrate::starting_bitrate_kbps(config.bitrate, config::video.max_bitrate);
 
     // Apply a bitrate change requested by the adaptive bitrate controller, logging once when the encoder can't do it.
     auto apply_dynamic_bitrate = [&](int bitrate_kbps) {
@@ -2784,14 +2794,14 @@ namespace video {
         return true;
       }
       if (!warned_bitrate_unsupported) {
-        BOOST_LOG(warning) << "Adaptive bitrate: this encoder can't change bitrate while streaming, keeping "sv << config.bitrate << " kbps"sv;
+        BOOST_LOG(warning) << "Adaptive bitrate: this encoder can't change bitrate while streaming, keeping "sv << starting_bitrate_kbps << " kbps"sv;
         warned_bitrate_unsupported = true;
       }
       return false;
     };
 
     // After an encoder restart, go back to the bitrate the controller had chosen instead of the session's starting bitrate.
-    if (dynamic_bitrate_kbps > 0 && dynamic_bitrate_kbps != config.bitrate) {
+    if (dynamic_bitrate_kbps > 0 && dynamic_bitrate_kbps != starting_bitrate_kbps) {
       BOOST_LOG(info) << "Adaptive bitrate: restoring "sv << dynamic_bitrate_kbps << " kbps after encoder restart"sv;
       apply_dynamic_bitrate(dynamic_bitrate_kbps);
     }

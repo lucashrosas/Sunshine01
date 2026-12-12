@@ -1237,14 +1237,18 @@ namespace stream {
         << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: "sv
         << report->previous_bitrate_kbps << " -> "sv << report->bitrate_kbps << " kbps ("sv
         << (report->congested ? "congestion"sv : "clean network"sv)
-        << ", sent "sv << report->data_packets_sent << ", lost "sv << report->data_packets_lost
-        << " = "sv << (loss_percent % (report->loss_ratio * 100.0)).str() << "%, frames lost "sv << report->frame_losses << ')';
+        << ", sent "sv << report->data_packets_sent
+        << ", lost unrecoverable "sv << report->unrecoverable_packets_lost << " = "sv << (loss_percent % (report->unrecoverable_loss_ratio * 100.0)).str() << '%'
+        << ", lost recovered by FEC "sv << report->recovered_packets_lost << " = "sv << (loss_percent % (report->recovered_loss_ratio * 100.0)).str() << '%'
+        << ", frames lost "sv << report->frame_losses << ", ignored IDR/RFI requests "sv << report->ignored_frame_loss_requests << ')';
       session->video.dynamic_bitrate_events->raise(report->bitrate_kbps);
-    } else if (report->congested || report->data_packets_lost > 0) {
+    } else if (report->congested || report->data_packets_lost > 0 || report->ignored_frame_loss_requests > 0) {
       BOOST_LOG(debug)
         << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: holding "sv
-        << report->bitrate_kbps << " kbps (sent "sv << report->data_packets_sent << ", lost "sv << report->data_packets_lost
-        << " = "sv << (loss_percent % (report->loss_ratio * 100.0)).str() << "%, frames lost "sv << report->frame_losses << ')';
+        << report->bitrate_kbps << " kbps (sent "sv << report->data_packets_sent
+        << ", lost unrecoverable "sv << report->unrecoverable_packets_lost << " = "sv << (loss_percent % (report->unrecoverable_loss_ratio * 100.0)).str() << '%'
+        << ", lost recovered by FEC "sv << report->recovered_packets_lost << " = "sv << (loss_percent % (report->recovered_loss_ratio * 100.0)).str() << '%'
+        << ", frames lost "sv << report->frame_losses << ", ignored IDR/RFI requests "sv << report->ignored_frame_loss_requests << ')';
     } else {
       BOOST_LOG(verbose)
         << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: "sv
@@ -1314,7 +1318,7 @@ namespace stream {
       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
 
       if (session->video.adaptive_bitrate) {
-        session->video.adaptive_bitrate->on_frame_loss();
+        session->video.adaptive_bitrate->on_frame_loss(std::chrono::steady_clock::now());
       }
 
       session->video.idr_events->raise(true);
@@ -1331,7 +1335,7 @@ namespace stream {
         << "lastFrame [" << lastFrame << ']';
 
       if (session->video.adaptive_bitrate) {
-        session->video.adaptive_bitrate->on_frame_loss();
+        session->video.adaptive_bitrate->on_frame_loss(std::chrono::steady_clock::now());
       }
 
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
@@ -2568,13 +2572,10 @@ namespace stream {
       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
       session->video.dynamic_bitrate_events = mail->event<int>(mail::dynamic_bitrate);
       if (config::stream.adaptive_bitrate != adaptive_bitrate::mode_e::disabled) {
-        auto ceiling_kbps = config.monitor.bitrate;
-        if (config::video.max_bitrate > 0) {
-          ceiling_kbps = std::min(ceiling_kbps, config::video.max_bitrate);
-        }
+        // Every encoder, NVENC included, starts at this bitrate, so the controller's ceiling matches the encoder
         session->video.adaptive_bitrate = std::make_unique<adaptive_bitrate::controller_t>(
           config::stream.adaptive_bitrate,
-          ceiling_kbps,
+          adaptive_bitrate::starting_bitrate_kbps(config.monitor.bitrate, config::video.max_bitrate),
           std::chrono::steady_clock::now()
         );
         BOOST_LOG(info)
