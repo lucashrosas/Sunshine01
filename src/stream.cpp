@@ -1235,7 +1235,7 @@ namespace stream {
     }
 
     // One line with everything the decision used, so a log shows why the bitrate moved or held.
-    auto details = [&report]() {
+    auto details = [&report, &controller]() {
       const auto percent_of = [](double ratio) {
         auto format = stat_trackers::two_digits_after_decimal();
         return (format % (ratio * 100.0)).str();
@@ -1265,15 +1265,36 @@ namespace stream {
         out << ", ignored at startup "sv << report->ignored_frame_requests;
       }
       out << ')';
+      if (controller->adaptive_fec()) {
+        out << ", FEC "sv << report->previous_fec_percentage << '%';
+        if (report->fec_changed()) {
+          out << " -> "sv << report->fec_percentage << '%';
+        }
+        out << ", worst block needed "sv << percent_of(report->worst_block_parity_needed / 100.0) << "% parity"sv;
+        if (report->encoder_bitrate_kbps != report->bitrate_kbps) {
+          out << ", encoder held at "sv << report->encoder_bitrate_kbps << " kbps to leave room for FEC"sv;
+        }
+      }
       return out.str();
     };
+
+    if (report->fec_changed()) {
+      BOOST_LOG(info)
+        << "Adaptive FEC ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: "sv
+        << report->previous_fec_percentage << "% -> "sv << report->fec_percentage << "% ("sv
+        << (report->fec_trouble ? "a block was lost or used half of its parity"sv : "clean network"sv)
+        << ", worst block needed "sv << stat_trackers::two_digits_after_decimal() % report->worst_block_parity_needed
+        << "% parity, unrecovered packets "sv << report->data_packets_unrecovered << ')';
+      latency_log::record_event("fec_change", "\"from_pct\":" + std::to_string(report->previous_fec_percentage) + ",\"to_pct\":" + std::to_string(report->fec_percentage) + ",\"trouble\":" + (report->fec_trouble ? "true" : "false") + ",\"worst_block_parity_needed_pct\":" + std::to_string(report->worst_block_parity_needed) + ",\"packets_unrecovered\":" + std::to_string(report->data_packets_unrecovered) + ",\"encoder_kbps\":" + std::to_string(report->encoder_bitrate_kbps));
+    }
 
     if (report->changed()) {
       BOOST_LOG(info)
         << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: "sv
-        << report->previous_bitrate_kbps << " -> "sv << report->bitrate_kbps << " kbps ("sv << details() << ')';
-      session->video.dynamic_bitrate_events->raise(report->bitrate_kbps);
-      latency_log::record_event("bitrate_change", "\"from_kbps\":" + std::to_string(report->previous_bitrate_kbps) + ",\"to_kbps\":" + std::to_string(report->bitrate_kbps) + ",\"congested\":" + (report->congested ? "true" : "false") + ",\"packets_sent\":" + std::to_string(report->data_packets_sent) + ",\"packets_lost\":" + std::to_string(report->data_packets_lost) + ",\"packets_recovered\":" + std::to_string(report->data_packets_recovered) + ",\"packets_unrecovered\":" + std::to_string(report->data_packets_unrecovered) + ",\"frames_lost\":" + std::to_string(report->frame_losses));
+        << report->previous_encoder_bitrate_kbps << " -> "sv << report->encoder_bitrate_kbps << " kbps ("sv
+        << "target "sv << report->bitrate_kbps << " kbps, "sv << details() << ')';
+      session->video.dynamic_bitrate_events->raise(report->encoder_bitrate_kbps);
+      latency_log::record_event("bitrate_change", "\"from_kbps\":" + std::to_string(report->previous_encoder_bitrate_kbps) + ",\"to_kbps\":" + std::to_string(report->encoder_bitrate_kbps) + ",\"target_kbps\":" + std::to_string(report->bitrate_kbps) + ",\"congested\":" + (report->congested ? "true" : "false") + ",\"packets_sent\":" + std::to_string(report->data_packets_sent) + ",\"packets_lost\":" + std::to_string(report->data_packets_lost) + ",\"packets_recovered\":" + std::to_string(report->data_packets_recovered) + ",\"packets_unrecovered\":" + std::to_string(report->data_packets_unrecovered) + ",\"frames_lost\":" + std::to_string(report->frame_losses) + ",\"fec_pct\":" + std::to_string(report->fec_percentage));
     } else if (report->congested || report->data_packets_lost > 0 || report->frame_requests > 0 || report->ignored_frame_requests > 0) {
       BOOST_LOG(debug)
         << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(controller->mode()) << "]: holding "sv
@@ -1978,6 +1999,19 @@ namespace stream {
 
       // There are 2 bits for FEC block count for a maximum of 4 FEC blocks
       constexpr auto MAX_FEC_BLOCKS = 4;
+
+      // Adaptive FEC: use the controller's percentage, lowered for this frame if it would need more than 4 blocks
+      if (session->video.adaptive_bitrate && session->video.adaptive_bitrate->adaptive_fec()) {
+        const auto wanted = session->video.adaptive_bitrate->current_fec_percentage();
+        const auto frame_packets = (payload.size() + (blocksize - 1)) / blocksize;
+        fecPercentage = adaptive_bitrate::max_fec_percentage_for_frame(wanted, frame_packets, MAX_FEC_BLOCKS, RS8_DATA_SHARDS_MAX);
+        if (fecPercentage < wanted) {
+          BOOST_LOG(debug)
+            << "Adaptive FEC: frame "sv << packet->frame_index() << " has "sv << frame_packets << " packets, sending it with "sv
+            << fecPercentage << "% FEC instead of "sv << wanted << "% to stay within "sv << MAX_FEC_BLOCKS << " FEC blocks"sv;
+          latency_log::record_event("fec_frame_limited", "\"frame\":" + std::to_string(packet->frame_index()) + ",\"packets\":" + std::to_string(frame_packets) + ",\"wanted_pct\":" + std::to_string(wanted) + ",\"used_pct\":" + std::to_string(fecPercentage));
+        }
+      }
 
       auto max_data_shards_per_fec_block = fec::max_data_shards(fecPercentage);
 
@@ -2760,12 +2794,23 @@ namespace stream {
         session->video.adaptive_bitrate = std::make_unique<adaptive_bitrate::controller_t>(
           config::stream.adaptive_bitrate,
           ceiling_kbps,
-          std::chrono::steady_clock::now()
+          std::chrono::steady_clock::now(),
+          config::stream.fec_percentage,
+          config::stream.adaptive_fec
         );
         BOOST_LOG(info)
           << "Adaptive bitrate ["sv << adaptive_bitrate::to_string(config::stream.adaptive_bitrate) << "] enabled: "sv
           << session->video.adaptive_bitrate->min_bitrate_kbps() << " to "sv
           << session->video.adaptive_bitrate->max_bitrate_kbps() << " kbps"sv;
+        if (session->video.adaptive_bitrate->adaptive_fec()) {
+          const auto profile = adaptive_bitrate::profile_for(config::stream.adaptive_bitrate);
+          BOOST_LOG(info)
+            << "Adaptive FEC ["sv << adaptive_bitrate::to_string(config::stream.adaptive_bitrate) << "] enabled: starts at "sv
+            << session->video.adaptive_bitrate->current_fec_percentage() << "%, range "sv
+            << profile.fec_min_percentage << "% to "sv << profile.fec_max_percentage << '%';
+        }
+      } else if (config::stream.adaptive_fec) {
+        BOOST_LOG(warning) << "Adaptive FEC needs adaptive_bitrate set to wifi or wired; keeping FEC at "sv << config::stream.fec_percentage << '%';
       }
       session->video.lowseq = 0;
       session->video.ping_payload = launch_session.av_ping_payload;

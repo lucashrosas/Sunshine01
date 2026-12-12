@@ -280,6 +280,7 @@ namespace config {
     bool dscp_tagging;  ///< Allow DSCP tagging of audio and video traffic when requested by the client.
 
     adaptive_bitrate::mode_e adaptive_bitrate;  ///< Adaptive video bitrate mode: disabled, Wi-Fi or wired.
+    bool adaptive_fec;  ///< Change the FEC percentage with the loss the client reports. Needs an adaptive bitrate mode.
 
     bool latency_log;  ///< Sunshine01: write the per-frame latency CSV and event log for every session.
     int latency_log_keep;  ///< Sunshine01: how many session folders to keep under latency_logs.

@@ -518,3 +518,174 @@ TEST(AdaptiveBitrateControllerTests, WindowWithoutTrafficIsClean) {
   EXPECT_DOUBLE_EQ(report->loss_ratio, 0.0);
   EXPECT_FALSE(report->congested);
 }
+
+TEST(AdaptiveFecTests, FrameLimitKeepsRequestedPercentageForNormalFrames) {
+  EXPECT_EQ(adaptive_bitrate::max_fec_percentage_for_frame(20, 100, 4, 255), 20);
+  EXPECT_EQ(adaptive_bitrate::max_fec_percentage_for_frame(50, 680, 4, 255), 50);
+}
+
+TEST(AdaptiveFecTests, FrameLimitLowersPercentageForLargeFrames) {
+  // At 46% a block holds 174 data packets, so 700 packets need 5 blocks; at 45% it holds 175 and 4 blocks fit
+  EXPECT_EQ(adaptive_bitrate::max_fec_percentage_for_frame(50, 700, 4, 255), 45);
+}
+
+TEST(AdaptiveFecTests, FrameLimitReturnsZeroWhenNothingFits) {
+  EXPECT_EQ(adaptive_bitrate::max_fec_percentage_for_frame(20, 1100, 4, 255), 0);
+  EXPECT_EQ(adaptive_bitrate::max_fec_percentage_for_frame(-5, 10, 4, 255), 0);
+}
+
+TEST(AdaptiveFecTests, ParityNeededCountsMissingDataAndParity) {
+  EXPECT_DOUBLE_EQ(make_status(100, 90, 20, 15).parity_needed_percentage(), 15.0);
+  EXPECT_DOUBLE_EQ(make_status(100, 100, 20, 20).parity_needed_percentage(), 0.0);
+  EXPECT_DOUBLE_EQ(make_status(0, 0, 0, 0).parity_needed_percentage(), 0.0);
+}
+
+TEST(AdaptiveFecTests, OffByDefault) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wifi, 20000, now};
+  EXPECT_FALSE(controller.adaptive_fec());
+  EXPECT_EQ(controller.current_fec_percentage(), 20);
+  auto report = unrecovered_window(controller, now, 40);
+  ASSERT_TRUE(report);
+  EXPECT_FALSE(report->fec_changed());
+  EXPECT_EQ(controller.current_fec_percentage(), 20);
+  EXPECT_EQ(report->encoder_bitrate_kbps, report->bitrate_kbps);
+}
+
+TEST(AdaptiveFecTests, NeedsAdaptiveBitrateMode) {
+  const auto now = clock::now();
+  controller_t controller {mode_e::disabled, 20000, now, 20, true};
+  EXPECT_FALSE(controller.adaptive_fec());
+  EXPECT_EQ(controller.current_fec_percentage(), 20);
+}
+
+TEST(AdaptiveFecTests, StartsAtConfiguredPercentageWithinProfile) {
+  const auto now = clock::now();
+  controller_t wifi {mode_e::wifi, 20000, now, 20, true};
+  EXPECT_TRUE(wifi.adaptive_fec());
+  EXPECT_EQ(wifi.current_fec_percentage(), 20);
+  EXPECT_EQ(wifi.base_fec_percentage(), 20);
+
+  controller_t wired {mode_e::wired, 20000, now, 40, true};
+  EXPECT_EQ(wired.current_fec_percentage(), 30);
+}
+
+TEST(AdaptiveFecTests, RisesWhenBlockUsesHalfItsParity) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wifi, 20000, now, 20, true};
+  controller.on_data_packets_sent(1000);
+  controller.on_frame_fec_status(make_status(100, 88, 20, 20));
+  now += 500ms;
+  auto report = controller.update(now);
+  ASSERT_TRUE(report);
+  EXPECT_DOUBLE_EQ(report->worst_block_parity_needed, 12.0);
+  EXPECT_TRUE(report->fec_trouble);
+  EXPECT_FALSE(report->congested);
+  EXPECT_EQ(report->previous_fec_percentage, 20);
+  EXPECT_EQ(report->fec_percentage, 30);
+  EXPECT_TRUE(report->fec_changed());
+  EXPECT_EQ(controller.current_fec_percentage(), 30);
+  // Video makes room for the extra parity: 20000 * 120 / 130
+  EXPECT_EQ(report->bitrate_kbps, 20000);
+  EXPECT_EQ(report->encoder_bitrate_kbps, 18462);
+  EXPECT_TRUE(report->changed());
+}
+
+TEST(AdaptiveFecTests, JumpsToTwiceWhatTheWorstBlockNeeded) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wifi, 20000, now, 20, true};
+  controller.on_data_packets_sent(1000);
+  controller.on_frame_fec_status(make_status(100, 80, 20, 20));
+  now += 500ms;
+  auto report = controller.update(now);
+  ASSERT_TRUE(report);
+  EXPECT_EQ(report->fec_percentage, 40);
+}
+
+TEST(AdaptiveFecTests, StopsAtProfileMaximum) {
+  auto now = clock::now();
+  controller_t wifi {mode_e::wifi, 20000, now, 20, true};
+  controller_t wired {mode_e::wired, 20000, now, 20, true};
+  auto wifi_now = now;
+  auto wired_now = now;
+  for (int i = 0; i < 10; ++i) {
+    unrecovered_window(wifi, wifi_now, 40);
+    unrecovered_window(wired, wired_now, 40);
+  }
+  EXPECT_EQ(wifi.current_fec_percentage(), 50);
+  EXPECT_EQ(wired.current_fec_percentage(), 30);
+}
+
+TEST(AdaptiveFecTests, HoldsWhileParityIsStillUsed) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wired, 20000, now, 20, true};
+  for (int i = 0; i < 12; ++i) {
+    controller.on_data_packets_sent(1000);
+    // 6% needed: more than a quarter of 20%, less than half
+    controller.on_frame_fec_status(make_status(100, 94, 20, 20));
+    now += 500ms;
+    auto report = controller.update(now);
+    ASSERT_TRUE(report);
+    EXPECT_FALSE(report->fec_trouble);
+    EXPECT_EQ(report->fec_percentage, 20) << i;
+  }
+}
+
+TEST(AdaptiveFecTests, LowersToMinimumOnCleanNetwork) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wifi, 20000, now, 20, true};
+  controller.on_data_packets_sent(1000);
+  controller.on_frame_fec_status(make_status(100, 88, 20, 20));
+  now += 500ms;
+  ASSERT_EQ(controller.update(now)->fec_percentage, 30);
+
+  // The Wi-Fi profile waits 4 s without trouble before the first decrease
+  for (int i = 0; i < 7; ++i) {
+    EXPECT_EQ(clean_window(controller, now)->fec_percentage, 30) << i;
+  }
+  auto report = clean_window(controller, now);
+  EXPECT_EQ(report->fec_percentage, 25);
+  EXPECT_EQ(report->encoder_bitrate_kbps, 19200);
+
+  // Then 5 points per second, down to 10%
+  EXPECT_EQ(clean_window(controller, now)->fec_percentage, 25);
+  report = clean_window(controller, now);
+  EXPECT_EQ(report->fec_percentage, 20);
+  EXPECT_EQ(report->encoder_bitrate_kbps, 20000);
+  for (int i = 0; i < 20; ++i) {
+    report = clean_window(controller, now);
+  }
+  EXPECT_EQ(report->fec_percentage, 10);
+  // Less FEC than the start saves bandwidth; the video bitrate stays at the ceiling
+  EXPECT_EQ(report->encoder_bitrate_kbps, 20000);
+}
+
+TEST(AdaptiveFecTests, RisesFromZeroOnAnyLoss) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wifi, 20000, now, 0, true};
+  controller.on_data_packets_sent(1000);
+  controller.on_frame_fec_status(make_status(100, 95, 0, 0));
+  now += 500ms;
+  auto report = controller.update(now);
+  ASSERT_TRUE(report);
+  EXPECT_TRUE(report->fec_trouble);
+  EXPECT_EQ(report->fec_percentage, 10);
+  // The lost frame also lowers the target to 15000, which is below the FEC budget of 20000 * 100 / 110
+  EXPECT_EQ(report->bitrate_kbps, 15000);
+  EXPECT_EQ(report->encoder_bitrate_kbps, 15000);
+}
+
+TEST(AdaptiveFecTests, EncoderBitrateUsesLowerOfTargetAndFecBudget) {
+  auto now = clock::now();
+  controller_t controller {mode_e::wifi, 20000, now, 20, true};
+  // Heavy recovered loss lowers the target to 15000 and raises FEC to 30%
+  controller.on_data_packets_sent(1000);
+  controller.on_frame_fec_status(make_status(1000, 880, 200, 200));
+  now += 500ms;
+  auto report = controller.update(now);
+  ASSERT_TRUE(report);
+  EXPECT_TRUE(report->congested);
+  EXPECT_EQ(report->bitrate_kbps, 15000);
+  EXPECT_EQ(report->fec_percentage, 30);
+  EXPECT_EQ(report->encoder_bitrate_kbps, 15000);
+}
