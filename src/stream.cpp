@@ -27,6 +27,7 @@
 // local includes
 #include "config.h"
 #include "display_device.h"
+#include "display_pacing.h"
 #include "globals.h"
 #include "input.h"
 #include "latency_log.h"
@@ -1345,6 +1346,58 @@ namespace stream {
   }
 
   /**
+   * @brief Sunshine01: use a display pacing report from Moonlight S01 (control type 0x5511).
+   *
+   * The client reports its real screen refresh period and how long before each refresh its frames
+   * finish decoding. The capture loop then paces itself to that screen (see display_pacing.h).
+   *
+   * @param payload Report payload (after the control header).
+   */
+  static void handle_display_pacing_report(const std::string_view &payload) {
+    auto report = display_pacing::parse_report(payload.data(), payload.size());
+    if (!report) {
+      BOOST_LOG(debug) << "Display pacing: ignoring report ("sv << payload.size() << " bytes, unknown magic or version)"sv;
+      return;
+    }
+
+    auto update = display_pacing::submit_report(*report);
+    if (!update) {
+      // Pacing is off in the config; say so now and then so the user knows why nothing changes.
+      if (report->sequence % 120 == 1) {
+        BOOST_LOG(info) << "Display pacing: the client sends screen reports, but display_pacing is disabled in the config"sv;
+      }
+      return;
+    }
+
+    latency_log::record_event("display_pacing", display_pacing::event_fields(*report, *update));
+
+    if (update->result != display_pacing::result_e::accepted) {
+      BOOST_LOG(debug)
+        << "Display pacing: report "sv << report->sequence << " not used ("sv << display_pacing::to_string(update->result)
+        << "): tick "sv << report->tick_period_ns << " ns, "sv << report->samples << " samples"sv;
+      return;
+    }
+
+    if (report->sequence == 1 || update->lock_changed) {
+      std::string_view state = "lost lock"sv;
+      if (update->locked) {
+        state = "locked"sv;
+      } else if (report->sequence == 1) {
+        state = "started"sv;
+      }
+      BOOST_LOG(info)
+        << "Display pacing: "sv << state
+        << ", client screen "sv << 1e9 / report->display_period_ns << " Hz, capture every "sv << report->tick_period_ns / 1000.0
+        << " us, lead "sv << report->lead_median_us << " us (error "sv << update->error_us << " us), trim "sv << update->trim_ns << " ns"sv;
+    }
+    BOOST_LOG(verbose)
+      << "Display pacing: report "sv << report->sequence << " lead "sv << report->lead_median_us << " us (spread "sv << report->lead_spread_us
+      << ") error "sv << update->error_us << " us shift "sv << update->shift_ns / 1000 << " us trim "sv << update->trim_ns << " ns; client "sv
+      << report->frames_rendered << '/' << report->frames_decoded << " rendered; host "sv << update->new_frames << '/' << update->ticks
+      << " ticks with a new frame, "sv << update->late_ticks << " late"sv;
+  }
+
+  /**
    * @brief Run the broadcast control-channel worker thread.
    *
    * @param server RTSP server instance handling the request.
@@ -1359,6 +1412,10 @@ namespace stream {
 
     server->map(latency_log::TIME_SYNC_TYPE, [](session_t *session, const std::string_view &payload) {
       handle_time_sync_request(session, payload);
+    });
+
+    server->map(display_pacing::REPORT_TYPE, [](session_t *, const std::string_view &payload) {
+      handle_display_pacing_report(payload);
     });
 
     server->map(FRAME_FEC_STATUS_TYPE, [](session_t *session, const std::string_view &payload) {
@@ -2566,6 +2623,18 @@ namespace stream {
     auto timeline_guard = util::fail_guard([timeline_started]() {
       if (timeline_started) {
         latency_log::end_session();
+      }
+    });
+
+    // Sunshine01: let Moonlight S01 pace the capture to its screen (starts with its first report).
+    if (config::stream.display_pacing) {
+      display_pacing::settings_t pacing_settings;
+      pacing_settings.target_lead = std::chrono::microseconds {config::stream.display_pacing_lead_us};
+      display_pacing::begin_session(pacing_settings, session->config.monitor.framerate);
+    }
+    auto pacing_guard = util::fail_guard([]() {
+      if (config::stream.display_pacing) {
+        display_pacing::end_session();
       }
     });
 

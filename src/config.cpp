@@ -827,6 +827,9 @@ namespace config {
 
     true,  // latency_log
     10,  // latency_log_keep
+
+    true,  // display_pacing
+    5000,  // display_pacing_lead_us
   };
 
   /**
@@ -1861,6 +1864,8 @@ namespace config {
     generic_f(vars, "adaptive_bitrate", stream.adaptive_bitrate, adaptive_bitrate::mode_from_view);
     bool_f(vars, "latency_log", stream.latency_log);
     int_between_f(vars, "latency_log_keep", stream.latency_log_keep, {1, 1000});
+    bool_f(vars, "display_pacing", stream.display_pacing);
+    int_between_f(vars, "display_pacing_lead_us", stream.display_pacing_lead_us, {1000, 15000});
 
     path_f(vars, "file_apps", stream.file_apps);
 #ifndef __ANDROID__

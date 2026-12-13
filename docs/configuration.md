@@ -2020,6 +2020,65 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### display_pacing
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sunshine01: capture in step with the client's screen. Moonlight S01 (setting "Sunshine01: match my
+            screen's refresh") measures its real refresh period and, every half second, how long before the next
+            refresh each frame finishes decoding. The host then captures one frame per client refresh (two for a
+            120 fps stream on a 60 Hz screen) and nudges the capture times until that lead equals
+            `display_pacing_lead_us`. This removes the slow drift between a 60 fps stream and a screen that really
+            runs at, for example, 59.87 Hz, which shows up as bursts of dropped and repeated frames every few seconds.
+            Pacing starts with the first report and stops 2 seconds after the last one. Stock Moonlight never sends
+            the report, so nothing changes for it.
+            @note{Windows capture only. When the game itself runs at exactly 60 fps, one game frame every few seconds
+            is skipped on the host instead of being dropped on the client.}
+            @tip{Each report is written to `host_events.jsonl` as a `display_pacing` event, and lock changes are
+            logged at the info level.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            display_pacing = disabled
+            @endcode</td>
+    </tr>
+</table>
+
+### display_pacing_lead_us
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            How long before the client's next screen refresh each frame should finish decoding, in microseconds
+            (1000 to 15000). Lower means less latency but more frames dropped when the network or the decoder is
+            a little late.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            5000
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            display_pacing_lead_us = 6500
+            @endcode</td>
+    </tr>
+</table>
+
 ## Config Files
 
 ### latency_log

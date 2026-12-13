@@ -283,6 +283,9 @@ namespace config {
 
     bool latency_log;  ///< Sunshine01: write the per-frame latency CSV and event log for every session.
     int latency_log_keep;  ///< Sunshine01: how many session folders to keep under latency_logs.
+
+    bool display_pacing;  ///< Sunshine01: capture in step with the client screen when the client reports it.
+    int display_pacing_lead_us;  ///< Sunshine01: wanted time from decode end to the next client screen refresh.
   };
 
   /**

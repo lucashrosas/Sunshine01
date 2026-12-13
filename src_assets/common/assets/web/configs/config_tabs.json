@@ -82,7 +82,9 @@
       "dscp_tagging": "enabled",
       "adaptive_bitrate": "disabled",
       "latency_log": "enabled",
-      "latency_log_keep": 10
+      "latency_log_keep": 10,
+      "display_pacing": "enabled",
+      "display_pacing_lead_us": 5000
     }
   },
   {
