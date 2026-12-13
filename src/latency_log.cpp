@@ -20,6 +20,17 @@
 #include <sstream>
 #include <thread>
 
+#ifdef _WIN32
+  // platform includes (only for QueryPerformanceCounter, see qpc_now_us)
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
+#endif
+
 namespace latency_log {
   namespace {
     using namespace std::chrono_literals;
@@ -29,6 +40,26 @@ namespace latency_log {
     constexpr auto SUMMARY_INTERVAL = 10s;
 
     const time_point process_start = clock::now();
+
+    /**
+     * @brief QueryPerformanceCounter in microseconds, or -1 where there is no QPC.
+     *
+     * Written into session.json as t0_qpc_us so programs that log QPC time (for example
+     * tools/latency/flash-test) can be put on this session's clock without assuming how
+     * steady_clock is implemented.
+     */
+    std::int64_t qpc_now_us() {
+#ifdef _WIN32
+      LARGE_INTEGER freq;
+      LARGE_INTEGER now;
+      if (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&now) || freq.QuadPart <= 0) {
+        return -1;
+      }
+      return (now.QuadPart / freq.QuadPart) * 1000000 + ((now.QuadPart % freq.QuadPart) * 1000000) / freq.QuadPart;
+#else
+      return -1;
+#endif
+    }
 
     struct state_t {
       std::mutex mutex;
@@ -201,6 +232,7 @@ namespace latency_log {
     }
 
     const auto t0 = clock::now();
+    const auto t0_qpc_us = qpc_now_us();
     {
       std::ofstream meta {folder / "session.json"};
       meta << "{\n"
@@ -210,6 +242,7 @@ namespace latency_log {
            << "  \"started_local\": \"" << local_timestamp("%Y-%m-%dT%H:%M:%S") << "\",\n"
            << "  \"clock\": \"steady_clock microseconds since t0\",\n"
            << "  \"t0_since_process_start_us\": " << std::chrono::duration_cast<std::chrono::microseconds>(t0 - process_start).count() << ",\n"
+           << "  \"t0_qpc_us\": " << t0_qpc_us << ",\n"
            << "  \"client_address\": \"" << json_escape(info.client_address) << "\",\n"
            << "  \"width\": " << info.width << ",\n"
            << "  \"height\": " << info.height << ",\n"
@@ -353,7 +386,8 @@ namespace latency_log {
         break;
       case 0x0000000C:
         info.kind = "pad";
-        info.code = le16(16) | (le16(28) << 16);
+        // buttonFlags at 16, buttonFlags2 at 30 (28 is tailA, a constant 0x009C).
+        info.code = le16(16) | (le16(30) << 16);
         break;
       case 0x55000002:
         info.kind = "touch";

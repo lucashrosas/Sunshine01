@@ -152,12 +152,13 @@ TEST(LatencyLogTest, SummaryIgnoresImpossibleValues) {
 }
 
 TEST(LatencyLogTest, DescribesInputPackets) {
-  // Gamepad packet (MULTI_CONTROLLER_MAGIC_GEN5): header + body; buttonFlags at offset 16, buttonFlags2 at 28.
-  std::vector<std::uint8_t> pad(30, 0);
+  // Gamepad packet (MULTI_CONTROLLER_MAGIC_GEN5, 34 bytes): buttonFlags at offset 16, tailA (0x009C) at 28, buttonFlags2 at 30.
+  std::vector<std::uint8_t> pad(34, 0);
   pad[4] = 0x0C;
   pad[16] = 0x00;
   pad[17] = 0x10;  // A button = 0x1000
-  pad[28] = 0x01;
+  pad[28] = 0x9C;  // tailA must not leak into the code
+  pad[30] = 0x01;
   const auto info = latency_log::describe_input(pad.data(), pad.size());
   EXPECT_STREQ(info.kind, "pad");
   EXPECT_EQ(info.code, 0x00011000u);
@@ -228,6 +229,12 @@ TEST(LatencyLogTest, SessionWritesFilesAndSummary) {
   }
   ASSERT_FALSE(folder.empty());
   EXPECT_TRUE(std::filesystem::exists(folder / "session.json"));
+  {
+    // t0_qpc_us lets QPC-based tools (tools/latency/flash-test) join this clock; -1 off Windows.
+    std::ifstream meta {folder / "session.json"};
+    const std::string text {std::istreambuf_iterator<char>(meta), std::istreambuf_iterator<char>()};
+    EXPECT_NE(text.find("\"t0_qpc_us\": "), std::string::npos);
+  }
 
   std::ifstream frames {folder / "host_frames.csv"};
   std::string line;

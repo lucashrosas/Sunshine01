@@ -121,8 +121,16 @@ def fit_clock(samples, keep_fraction=0.25):
         rows.append(((t1 + t4) / 2.0, offset, rtt))
     if not rows:
         return None
+    # Keep the lowest-RTT samples of each time slice, not of the whole session: if the quiet moments
+    # all fall in one part of the session, a global pick cannot see the drift between the clocks.
+    rows.sort(key=lambda r: r[0])
+    slices = min(10, max(1, len(rows) // 8))
+    used = []
+    for k in range(slices):
+        part = sorted(rows[k * len(rows) // slices:(k + 1) * len(rows) // slices], key=lambda r: r[2])
+        used.extend(part[: max(1, int(math.ceil(len(part) * keep_fraction)))])
+    used.sort(key=lambda r: r[0])
     rows.sort(key=lambda r: r[2])
-    used = rows[: max(1, int(math.ceil(len(rows) * keep_fraction)))]
     offsets = [r[1] for r in used]
     result = {
         "offset_us": statistics.median(offsets),
