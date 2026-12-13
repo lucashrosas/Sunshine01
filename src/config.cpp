@@ -824,6 +824,7 @@ namespace config {
     true,  // dscp_tagging
 
     adaptive_bitrate::mode_e::disabled,  // adaptive_bitrate
+    false,  // adaptive_fec
 
     true,  // latency_log
     10,  // latency_log_keep
@@ -1864,6 +1865,7 @@ namespace config {
     int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
     bool_f(vars, "dscp_tagging", stream.dscp_tagging);
     generic_f(vars, "adaptive_bitrate", stream.adaptive_bitrate, adaptive_bitrate::mode_from_view);
+    bool_f(vars, "adaptive_fec", stream.adaptive_fec);
     bool_f(vars, "latency_log", stream.latency_log);
     int_between_f(vars, "latency_log_keep", stream.latency_log_keep, {1, 1000});
     bool_f(vars, "host_telemetry", stream.host_telemetry);

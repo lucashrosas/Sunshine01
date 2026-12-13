@@ -7,7 +7,7 @@
  *  - `session.json`      what was negotiated (resolution, fps, codec, bitrate, packet size, FEC) and the clock base;
  *  - `host_frames.csv`   one row per encoded frame with the time of every stage on the host;
  *  - `host_events.jsonl` one JSON object per line for IDR/RFI requests, client loss reports,
- *                        bitrate changes, encoder problems and clock-sync exchanges.
+ *                        bitrate and FEC changes, encoder problems and clock-sync exchanges.
  *
  * All times are microseconds since the session's t0 (a steady_clock reading taken when the log
  * session starts), so they never jump with wall-clock changes. Moonlight01 writes the same kind of

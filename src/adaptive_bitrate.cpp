@@ -89,6 +89,12 @@ namespace adaptive_bitrate {
         .window = 500ms,
         .decrease_cooldown = 1000ms,
         .clean_time_before_increase = 2000ms,
+        .fec_min_percentage = 5,
+        .fec_max_percentage = 30,
+        .fec_step_up = 5,
+        .fec_step_down = 5,
+        .fec_clean_time_before_decrease = 2000ms,
+        .fec_decrease_interval = 1000ms,
       };
     }
 
@@ -104,11 +110,32 @@ namespace adaptive_bitrate {
       .window = 500ms,
       .decrease_cooldown = 1000ms,
       .clean_time_before_increase = 4000ms,
+      .fec_min_percentage = 10,
+      .fec_max_percentage = 50,
+      .fec_step_up = 10,
+      .fec_step_down = 5,
+      .fec_clean_time_before_decrease = 4000ms,
+      .fec_decrease_interval = 1000ms,
     };
   }
 
   int capped_bitrate_kbps(int requested_kbps, int max_bitrate_kbps) {
     return max_bitrate_kbps > 0 ? std::min(requested_kbps, max_bitrate_kbps) : requested_kbps;
+  }
+
+  int max_fec_percentage_for_frame(int requested_percentage, std::size_t frame_packets, int max_blocks, int max_shards) {
+    for (int percentage = std::max(requested_percentage, 0); percentage >= 0; --percentage) {
+      // Same integer math as the video thread: data shards per block, then blocks per frame
+      const auto data_shards_per_block = static_cast<std::size_t>((max_shards * 100) / (100 + percentage));
+      if (data_shards_per_block == 0) {
+        continue;
+      }
+      const auto blocks = (frame_packets + data_shards_per_block - 1) / data_shards_per_block;
+      if (blocks <= static_cast<std::size_t>(max_blocks)) {
+        return percentage;
+      }
+    }
+    return 0;
   }
 
   std::uint32_t frame_fec_status_t::lost_data_packets() const {
@@ -120,6 +147,18 @@ namespace adaptive_bitrate {
 
   bool frame_fec_status_t::unrecoverable() const {
     return static_cast<std::uint32_t>(received_data_packets) + received_parity_packets < total_data_packets;
+  }
+
+  double frame_fec_status_t::parity_needed_percentage() const {
+    if (total_data_packets == 0) {
+      return 0.0;
+    }
+    const auto sent = static_cast<std::uint32_t>(total_data_packets) + total_parity_packets;
+    const auto received = static_cast<std::uint32_t>(received_data_packets) + received_parity_packets;
+    if (received >= sent) {
+      return 0.0;
+    }
+    return 100.0 * static_cast<double>(sent - received) / static_cast<double>(total_data_packets);
   }
 
   std::optional<frame_fec_status_t> parse_frame_fec_status(std::string_view payload) {
@@ -143,16 +182,78 @@ namespace adaptive_bitrate {
     };
   }
 
-  controller_t::controller_t(mode_e mode, int max_bitrate_kbps, clock::time_point now):
+  controller_t::controller_t(mode_e mode, int max_bitrate_kbps, clock::time_point now, int base_fec_percentage, bool adaptive_fec):
       _mode {mode},
       _profile {profile_for(mode)},
       _max_bitrate_kbps {std::max(max_bitrate_kbps, 0)},
       _min_bitrate_kbps {min_bitrate_for(_profile, _max_bitrate_kbps)},
+      _adaptive_fec {adaptive_fec && mode != mode_e::disabled && _max_bitrate_kbps > 0},
+      _base_fec_percentage {std::max(base_fec_percentage, 0)},
+      // Start where the configuration says, but never above the profile's ceiling
+      _fec_percentage {_adaptive_fec ? std::min(_base_fec_percentage, _profile.fec_max_percentage) : _base_fec_percentage},
       _current_bitrate_kbps {_max_bitrate_kbps},
       _started {now},
       _window_start {now},
       _last_congestion {now},
-      _last_decrease {now} {
+      _last_decrease {now},
+      _encoder_bitrate_kbps {_max_bitrate_kbps},
+      _last_fec_trouble {now},
+      _last_fec_change {now} {
+  }
+
+  bool controller_t::adaptive_fec() const {
+    return _adaptive_fec;
+  }
+
+  int controller_t::current_fec_percentage() const {
+    return _fec_percentage.load(std::memory_order_relaxed);
+  }
+
+  int controller_t::base_fec_percentage() const {
+    return _base_fec_percentage;
+  }
+
+  int controller_t::encoder_bitrate_for(int target_kbps, int fec_percentage) const {
+    if (!_adaptive_fec || fec_percentage <= _base_fec_percentage) {
+      return target_kbps;
+    }
+    // Keep video plus parity within what the session had at the starting FEC percentage
+    const auto budget_kbps = static_cast<int>(std::lround(
+      static_cast<double>(_max_bitrate_kbps) * (100.0 + _base_fec_percentage) / (100.0 + fec_percentage)
+    ));
+    return std::clamp(std::min(target_kbps, budget_kbps), std::min(_min_bitrate_kbps, target_kbps), _max_bitrate_kbps);
+  }
+
+  void controller_t::update_fec(window_report_t &report, clock::time_point now) {
+    const int fec = _fec_percentage.load(std::memory_order_relaxed);
+    report.previous_fec_percentage = fec;
+    report.fec_percentage = fec;
+    if (!_adaptive_fec) {
+      return;
+    }
+
+    const double needed = report.worst_block_parity_needed;
+    // Trouble: a block FEC couldn't rebuild, or a block that used half of its parity or more
+    report.fec_trouble = report.data_packets_unrecovered > 0 || report.fec_frame_losses > 0 || (fec > 0 && needed >= fec * 0.5) || (fec == 0 && needed > 0.0);
+
+    int next = fec;
+    if (report.fec_trouble) {
+      _last_fec_trouble = now;
+      // Step up, or jump to twice what the worst block needed, whichever is higher
+      const auto wanted = std::max(fec + _profile.fec_step_up, static_cast<int>(std::ceil(needed * 2.0)));
+      next = std::min(wanted, std::max(_profile.fec_max_percentage, fec));
+    } else if (needed > fec * 0.25) {
+      // Parity is still being used: hold the percentage and restart the clean timer
+      _last_fec_trouble = now;
+    } else if (fec > _profile.fec_min_percentage && now - _last_fec_trouble >= _profile.fec_clean_time_before_decrease && now - _last_fec_change >= _profile.fec_decrease_interval) {
+      next = std::max(fec - _profile.fec_step_down, _profile.fec_min_percentage);
+    }
+
+    if (next != fec) {
+      _fec_percentage.store(next, std::memory_order_relaxed);
+      _last_fec_change = now;
+      report.fec_percentage = next;
+    }
   }
 
   bool controller_t::enabled() const {
@@ -184,6 +285,7 @@ namespace adaptive_bitrate {
   void controller_t::on_frame_fec_status(const frame_fec_status_t &status) {
     std::scoped_lock lock {_mutex};
     // Reed-Solomon rebuilds either every missing data packet of a block or none of them
+    _window_worst_parity_needed = std::max(_window_worst_parity_needed, status.parity_needed_percentage());
     if (status.unrecoverable()) {
       _window_unrecovered += status.lost_data_packets();
       ++_window_fec_frame_losses;
@@ -246,6 +348,12 @@ namespace adaptive_bitrate {
       .congested = false,
       .previous_bitrate_kbps = _current_bitrate_kbps,
       .bitrate_kbps = _current_bitrate_kbps,
+      .worst_block_parity_needed = _window_worst_parity_needed,
+      .fec_trouble = false,
+      .previous_fec_percentage = 0,
+      .fec_percentage = 0,
+      .previous_encoder_bitrate_kbps = _encoder_bitrate_kbps,
+      .encoder_bitrate_kbps = _encoder_bitrate_kbps,
     };
 
     report.recovered_loss_congestion = _window_sent > 0 && report.recovered_loss_ratio >= _profile.recovered_loss_threshold;
@@ -268,6 +376,10 @@ namespace adaptive_bitrate {
 
     report.bitrate_kbps = _current_bitrate_kbps;
 
+    update_fec(report, now);
+    _encoder_bitrate_kbps = encoder_bitrate_for(_current_bitrate_kbps, report.fec_percentage);
+    report.encoder_bitrate_kbps = _encoder_bitrate_kbps;
+
     _window_start = now;
     _window_sent = 0;
     _window_recovered = 0;
@@ -275,6 +387,7 @@ namespace adaptive_bitrate {
     _window_fec_frame_losses = 0;
     _window_frame_requests = 0;
     _window_ignored_frame_requests = 0;
+    _window_worst_parity_needed = 0.0;
 
     return report;
   }

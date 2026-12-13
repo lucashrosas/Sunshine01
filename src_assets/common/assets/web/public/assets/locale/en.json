@@ -246,6 +246,8 @@
     "adaptive_bitrate_disabled": "Disabled",
     "adaptive_bitrate_wifi": "Wi-Fi (react quickly to packet loss)",
     "adaptive_bitrate_wired": "Wired (stay close to the requested bitrate)",
+    "adaptive_fec": "Adaptive FEC",
+    "adaptive_fec_desc": "Raise error correction when the client loses packets and lower it on a clean network, instead of the fixed FEC percentage. Needs Adaptive Bitrate set to Wi-Fi or Wired.",
     "dscp_tagging": "DSCP Tagging",
     "latency_log": "Latency Log",
     "latency_log_desc": "Write a per-frame timeline (capture, encode, send) and an event log (input, IDR/RFI requests, client loss, bitrate changes) for every session, in a latency_logs folder next to sunshine.log. Used with Moonlight01 and tools/latency/join_logs.py to measure where the latency goes.",

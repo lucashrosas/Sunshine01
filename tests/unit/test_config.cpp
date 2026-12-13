@@ -256,6 +256,18 @@ TEST_F(ConfigPersistenceTest, ParsesAdaptiveBitrateOption) {
   EXPECT_EQ(config::stream.adaptive_bitrate, adaptive_bitrate::mode_e::disabled);
 }
 
+TEST_F(ConfigPersistenceTest, ParsesAdaptiveFecOption) {
+  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
+
+  config::apply_config_for_test("adaptive_fec = enabled\n");
+  EXPECT_TRUE(config::stream.adaptive_fec);
+
+  config::apply_config_for_test("adaptive_fec = disabled\n");
+  EXPECT_FALSE(config::stream.adaptive_fec);
+}
+
 /**
  * @brief Verify the Sunshine01 latency log options parse and clamp.
  */

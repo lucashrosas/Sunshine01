@@ -2020,6 +2020,39 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### adaptive_fec
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Change the FEC (error correction) percentage with the loss the client reports, instead of keeping
+            [fec_percentage](#fec_percentage) for the whole session. FEC starts at `fec_percentage`, goes up when a
+            block could not be rebuilt or used half or more of its parity, and goes down step by step once the network
+            has been clean for a while. A frame that would need more than 4 FEC blocks is sent with the highest
+            percentage that fits.
+            When FEC is above `fec_percentage`, the video bitrate goes down so video plus parity stays within the
+            bandwidth the session started with.
+            @note{Needs [adaptive_bitrate](#adaptive_bitrate) set to `wifi` or `wired`, which also picks the range:
+            10% to 50% on Wi-Fi, raised 10 points at a time and lowered 5 points per second after 4 seconds clean;
+            5% to 30% when wired, raised and lowered 5 points at a time, lowered after 2 seconds clean.}
+            @tip{Every change is logged at the info level with the parity the worst block needed.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            disabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            adaptive_fec = enabled
+            @endcode</td>
+    </tr>
+</table>
+
 ### display_pacing
 
 <table>

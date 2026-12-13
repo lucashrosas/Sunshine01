@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -59,6 +60,12 @@ namespace adaptive_bitrate {
     std::chrono::milliseconds window;  ///< Length of one evaluation window.
     std::chrono::milliseconds decrease_cooldown;  ///< Minimum time between two decreases.
     std::chrono::milliseconds clean_time_before_increase;  ///< Time without congestion required before each increase.
+    int fec_min_percentage;  ///< Lowest FEC percentage adaptive FEC goes down to on a clean network.
+    int fec_max_percentage;  ///< Highest FEC percentage adaptive FEC goes up to.
+    int fec_step_up;  ///< Percentage points added to FEC when a block was lost or used most of its parity.
+    int fec_step_down;  ///< Percentage points removed from FEC after a clean period.
+    std::chrono::milliseconds fec_clean_time_before_decrease;  ///< Time without FEC trouble required before FEC goes down.
+    std::chrono::milliseconds fec_decrease_interval;  ///< Minimum time between two FEC decreases.
   };
 
   /**
@@ -79,6 +86,21 @@ namespace adaptive_bitrate {
    * @return Bitrate the encoder should start with, in kbps.
    */
   int capped_bitrate_kbps(int requested_kbps, int max_bitrate_kbps);
+
+  /**
+   * @brief Find the highest FEC percentage, up to the one requested, that still fits a frame in the FEC block limit.
+   *
+   * A higher FEC percentage leaves room for fewer data packets per Reed-Solomon block, and the protocol
+   * allows only `max_blocks` blocks per frame. This mirrors the block count the video thread computes,
+   * so a large frame such as an IDR frame keeps FEC instead of being sent without it.
+   *
+   * @param requested_percentage FEC percentage the controller wants.
+   * @param frame_packets Packets the frame takes before parity is added.
+   * @param max_blocks FEC blocks allowed per frame.
+   * @param max_shards Data and parity shards allowed per block.
+   * @return The requested percentage, or a lower one that fits. Zero when even zero FEC doesn't fit.
+   */
+  int max_fec_percentage_for_frame(int requested_percentage, std::size_t frame_packets, int max_blocks, int max_shards);
 
   /**
    * @brief Per-frame forward error correction status reported by Moonlight.
@@ -112,6 +134,13 @@ namespace adaptive_bitrate {
      * @return `true` when fewer packets arrived than the data packets needed to rebuild the block.
      */
     bool unrecoverable() const;
+
+    /**
+     * @brief Parity the block would have needed to rebuild every missing packet.
+     *
+     * @return Missing data and parity packets as a percentage of the block's data packets, or zero when it has none.
+     */
+    double parity_needed_percentage() const;
   };
 
   /**
@@ -147,16 +176,31 @@ namespace adaptive_bitrate {
     bool unrecovered_loss_congestion;  ///< Whether unrecovered packet loss reached its threshold.
     bool frame_loss_congestion;  ///< Whether lost frames reached their threshold.
     bool congested;  ///< Whether the window counted as congestion.
-    int previous_bitrate_kbps;  ///< Bitrate before the window was evaluated.
-    int bitrate_kbps;  ///< Bitrate after the window was evaluated.
+    int previous_bitrate_kbps;  ///< Bitrate target before the window was evaluated.
+    int bitrate_kbps;  ///< Bitrate target after the window was evaluated.
+    double worst_block_parity_needed;  ///< Parity the worst reported block needed, as a percentage of its data packets.
+    bool fec_trouble;  ///< Whether a block was lost or used at least half of its parity, which raises FEC.
+    int previous_fec_percentage;  ///< FEC percentage before the window was evaluated.
+    int fec_percentage;  ///< FEC percentage after the window was evaluated.
+    int previous_encoder_bitrate_kbps;  ///< Bitrate the encoder used before the window.
+    int encoder_bitrate_kbps;  ///< Bitrate the encoder should use now: the target, lowered when FEC is above its starting value.
 
     /**
-     * @brief Check whether the window changed the bitrate.
+     * @brief Check whether the window changed the encoder bitrate.
      *
-     * @return `true` when the bitrate after the window differs from the one before it.
+     * @return `true` when the encoder bitrate after the window differs from the one before it.
      */
     bool changed() const {
-      return bitrate_kbps != previous_bitrate_kbps;
+      return encoder_bitrate_kbps != previous_encoder_bitrate_kbps;
+    }
+
+    /**
+     * @brief Check whether the window changed the FEC percentage.
+     *
+     * @return `true` when the FEC percentage after the window differs from the one before it.
+     */
+    bool fec_changed() const {
+      return fec_percentage != previous_fec_percentage;
     }
   };
 
@@ -175,8 +219,11 @@ namespace adaptive_bitrate {
      * @param mode Configured adaptive bitrate mode.
      * @param max_bitrate_kbps Bitrate the encoder was created with, used as the ceiling.
      * @param now Time the stream started.
+     * @param base_fec_percentage FEC percentage from the configuration, used as the starting value.
+     *        The session bitrate was already lowered to leave room for this much FEC.
+     * @param adaptive_fec Whether the controller also changes the FEC percentage.
      */
-    controller_t(mode_e mode, int max_bitrate_kbps, clock::time_point now);
+    controller_t(mode_e mode, int max_bitrate_kbps, clock::time_point now, int base_fec_percentage = 20, bool adaptive_fec = false);
 
     /**
      * @brief Check whether the controller changes the bitrate.
@@ -184,6 +231,29 @@ namespace adaptive_bitrate {
      * @return `true` when a mode other than `mode_e::disabled` is set and the ceiling is positive.
      */
     bool enabled() const;
+
+    /**
+     * @brief Check whether the controller changes the FEC percentage.
+     *
+     * @return `true` when the controller is enabled and adaptive FEC was requested.
+     */
+    bool adaptive_fec() const;
+
+    /**
+     * @brief Get the FEC percentage frames should use now.
+     *
+     * Safe to call for every frame: it doesn't take the lock.
+     *
+     * @return Current FEC percentage.
+     */
+    int current_fec_percentage() const;
+
+    /**
+     * @brief Get the FEC percentage the session started with.
+     *
+     * @return Starting FEC percentage.
+     */
+    int base_fec_percentage() const;
 
     /**
      * @brief Get the mode the controller was created with.
@@ -250,6 +320,9 @@ namespace adaptive_bitrate {
     const profile_t _profile;  ///< Tuning values for the mode.
     const int _max_bitrate_kbps;  ///< Bitrate ceiling in kbps.
     const int _min_bitrate_kbps;  ///< Bitrate floor in kbps.
+    const bool _adaptive_fec;  ///< Whether FEC changes with the loss the client reports.
+    const int _base_fec_percentage;  ///< FEC percentage from the configuration.
+    std::atomic<int> _fec_percentage;  ///< FEC percentage frames use now, read by the video thread without the lock.
 
     mutable std::mutex _mutex;  ///< Guards the state below, shared by the control and video threads.
     int _current_bitrate_kbps;  ///< Bitrate the encoder should use now.
@@ -258,6 +331,9 @@ namespace adaptive_bitrate {
     clock::time_point _last_congestion;  ///< End of the last window that counted as congestion.
     clock::time_point _last_decrease;  ///< Time of the last decrease.
     bool _decreased_once = false;  ///< Whether a decrease has happened, so the first one skips the cooldown.
+    int _encoder_bitrate_kbps;  ///< Bitrate the encoder uses now.
+    clock::time_point _last_fec_trouble;  ///< End of the last window where a block was lost or used most of its parity.
+    clock::time_point _last_fec_change;  ///< Time FEC last changed.
 
     std::uint64_t _window_sent = 0;  ///< Data packets sent in the running window.
     std::uint64_t _window_recovered = 0;  ///< Lost data packets rebuilt by FEC in the running window.
@@ -266,6 +342,27 @@ namespace adaptive_bitrate {
     int _window_frame_requests = 0;  ///< IDR and invalidation requests in the running window, after the startup grace.
     int _window_ignored_frame_requests = 0;  ///< IDR and invalidation requests ignored in the running window during the startup grace.
     int _carried_frame_requests = 0;  ///< Requests from the previous window that didn't count yet and wait for another one.
+    double _window_worst_parity_needed = 0.0;  ///< Highest parity a reported block needed in the running window, in percent.
+
+    /**
+     * @brief Move the FEC percentage after a window.
+     *
+     * @param report Window report to read and fill in. The caller holds the lock.
+     * @param now Time the window ended.
+     */
+    void update_fec(window_report_t &report, clock::time_point now);
+
+    /**
+     * @brief Bitrate the encoder should use for a target and FEC percentage.
+     *
+     * Above the starting FEC percentage, the video bitrate goes down so video plus parity stays
+     * within what the session had at the starting percentage.
+     *
+     * @param target_kbps Bitrate chosen by the loss controller.
+     * @param fec_percentage FEC percentage in use.
+     * @return Encoder bitrate in kbps.
+     */
+    int encoder_bitrate_for(int target_kbps, int fec_percentage) const;
   };
 
 }  // namespace adaptive_bitrate

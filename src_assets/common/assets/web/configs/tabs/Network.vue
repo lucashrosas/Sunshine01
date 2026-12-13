@@ -193,6 +193,14 @@ const effectivePort = computed(() => Number(config.value?.port ?? defaultMoonlig
       <div class="form-text">{{ $t('config.adaptive_bitrate_desc') }}</div>
     </div>
 
+    <!-- Adaptive FEC -->
+    <Checkbox class="mb-3"
+              id="adaptive_fec"
+              locale-prefix="config"
+              v-model="config.adaptive_fec"
+              default="false"
+    ></Checkbox>
+
     <!-- Latency Log (Sunshine01) -->
     <Checkbox class="mb-3"
               id="latency_log"
