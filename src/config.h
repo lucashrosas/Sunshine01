@@ -285,6 +285,9 @@ namespace config {
     int latency_log_keep;  ///< Sunshine01: how many session folders to keep under latency_logs.
     bool host_telemetry;  ///< Sunshine01: sample GPU, CPU, memory, network, Wi-Fi and power state into host_system.csv (needs latency_log).
     int host_telemetry_interval;  ///< Sunshine01: milliseconds between host telemetry samples.
+
+    bool display_pacing;  ///< Sunshine01: capture in step with the client screen when the client reports it.
+    int display_pacing_lead_us;  ///< Sunshine01: wanted time from decode end to the next client screen refresh.
   };
 
   /**

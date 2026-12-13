@@ -829,6 +829,9 @@ namespace config {
     10,  // latency_log_keep
     true,  // host_telemetry
     1000,  // host_telemetry_interval
+
+    true,  // display_pacing
+    5000,  // display_pacing_lead_us
   };
 
   /**
@@ -1865,6 +1868,8 @@ namespace config {
     int_between_f(vars, "latency_log_keep", stream.latency_log_keep, {1, 1000});
     bool_f(vars, "host_telemetry", stream.host_telemetry);
     int_between_f(vars, "host_telemetry_interval", stream.host_telemetry_interval, {250, 10000});
+    bool_f(vars, "display_pacing", stream.display_pacing);
+    int_between_f(vars, "display_pacing_lead_us", stream.display_pacing_lead_us, {1000, 15000});
 
     path_f(vars, "file_apps", stream.file_apps);
 #ifndef __ANDROID__

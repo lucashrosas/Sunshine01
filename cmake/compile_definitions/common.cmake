@@ -203,6 +203,8 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/latency_log.cpp"
         "${CMAKE_SOURCE_DIR}/src/host_telemetry.h"
         "${CMAKE_SOURCE_DIR}/src/host_telemetry.cpp"
+        "${CMAKE_SOURCE_DIR}/src/display_pacing.h"
+        "${CMAKE_SOURCE_DIR}/src/display_pacing.cpp"
         "${CMAKE_SOURCE_DIR}/src/qpc_math.h"
         ${PLATFORM_TARGET_FILES})
 

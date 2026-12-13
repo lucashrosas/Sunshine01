@@ -223,5 +223,20 @@ const effectivePort = computed(() => Number(config.value?.port ?? defaultMoonlig
       <div class="form-text">{{ $t('config.host_telemetry_interval_desc') }}</div>
     </div>
 
+    <!-- Display Rate Match (Sunshine01) -->
+    <Checkbox class="mb-3"
+              id="display_pacing"
+              locale-prefix="config"
+              v-model="config.display_pacing"
+              default="true"
+    ></Checkbox>
+
+    <!-- Display Rate Match target lead -->
+    <div class="mb-3">
+      <label for="display_pacing_lead_us" class="form-label">{{ $t('config.display_pacing_lead_us') }}</label>
+      <input type="number" min="1000" max="15000" class="form-control" id="display_pacing_lead_us" placeholder="5000" v-model="config.display_pacing_lead_us" />
+      <div class="form-text">{{ $t('config.display_pacing_lead_us_desc') }}</div>
+    </div>
+
   </div>
 </template>
