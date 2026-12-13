@@ -283,6 +283,8 @@ namespace config {
 
     bool latency_log;  ///< Sunshine01: write the per-frame latency CSV and event log for every session.
     int latency_log_keep;  ///< Sunshine01: how many session folders to keep under latency_logs.
+    bool host_telemetry;  ///< Sunshine01: sample GPU, CPU, memory, network, Wi-Fi and power state into host_system.csv (needs latency_log).
+    int host_telemetry_interval;  ///< Sunshine01: milliseconds between host telemetry samples.
   };
 
   /**

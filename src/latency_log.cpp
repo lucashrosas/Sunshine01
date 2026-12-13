@@ -278,6 +278,16 @@ namespace latency_log {
     return s.running ? s.id : std::string {};
   }
 
+  std::filesystem::path session_dir() {
+    auto &s = state();
+    std::lock_guard lg {s.mutex};
+    return s.running ? s.dir : std::filesystem::path {};
+  }
+
+  void log_message(level_e level, const std::string &message) {
+    emit(level, message);
+  }
+
   std::int64_t to_session_us(time_point tp) {
     const auto t0 = g_active ? time_point {std::chrono::nanoseconds {g_t0_ns.load()}} : process_start;
     return std::chrono::duration_cast<std::chrono::microseconds>(tp - t0).count();

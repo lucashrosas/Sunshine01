@@ -28,6 +28,7 @@
 #include "config.h"
 #include "display_device.h"
 #include "globals.h"
+#include "host_telemetry.h"
 #include "input.h"
 #include "latency_log.h"
 #include "logging.h"
@@ -2563,7 +2564,22 @@ namespace stream {
         BOOST_LOG(info) << "Latency log: not recording this session (another session is already being recorded or the folder could not be created)"sv;
       }
     }
-    auto timeline_guard = util::fail_guard([timeline_started]() {
+    // Sunshine01: sample GPU, CPU, memory, network, Wi-Fi and power state into the same session folder
+    // (config `host_telemetry`, on by default; needs the latency log).
+    bool telemetry_started = false;
+    if (timeline_started && config::stream.host_telemetry) {
+      host_telemetry::options_t telemetry_options;
+      telemetry_options.dir = latency_log::session_dir();
+      telemetry_options.session_id = latency_log::session_id();
+      telemetry_options.client_address = address.to_string();
+      telemetry_options.interval = std::chrono::milliseconds {config::stream.host_telemetry_interval};
+      telemetry_started = host_telemetry::start(telemetry_options);
+    }
+    auto timeline_guard = util::fail_guard([timeline_started, telemetry_started]() {
+      // Telemetry first, so its last events still land in host_events.jsonl.
+      if (telemetry_started) {
+        host_telemetry::stop();
+      }
       if (timeline_started) {
         latency_log::end_session();
       }

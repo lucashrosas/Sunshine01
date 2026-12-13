@@ -82,7 +82,9 @@
       "dscp_tagging": "enabled",
       "adaptive_bitrate": "disabled",
       "latency_log": "enabled",
-      "latency_log_keep": 10
+      "latency_log_keep": 10,
+      "host_telemetry": "enabled",
+      "host_telemetry_interval": 1000
     }
   },
   {

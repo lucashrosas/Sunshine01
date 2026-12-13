@@ -273,6 +273,23 @@ TEST_F(ConfigPersistenceTest, ParsesLatencyLogOptions) {
 }
 
 /**
+ * @brief Verify the Sunshine01 host telemetry options parse and ignore out-of-range intervals.
+ */
+TEST_F(ConfigPersistenceTest, ParsesHostTelemetryOptions) {
+  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
+
+  config::apply_config_for_test("host_telemetry = disabled\nhost_telemetry_interval = 500\n");
+  EXPECT_FALSE(config::stream.host_telemetry);
+  EXPECT_EQ(config::stream.host_telemetry_interval, 500);
+
+  config::apply_config_for_test("host_telemetry = enabled\nhost_telemetry_interval = 50\n");
+  EXPECT_TRUE(config::stream.host_telemetry);
+  EXPECT_EQ(config::stream.host_telemetry_interval, 500);  // below 250: ignored, previous value kept
+}
+
+/**
  * @brief Verify mixed-case boolean values update configuration correctly.
  */
 TEST_F(ConfigPersistenceTest, ParsesBooleanOptionsCaseInsensitively) {

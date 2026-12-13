@@ -2074,6 +2074,65 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### host_telemetry
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sunshine01: while `latency_log` records a session, sample the host PC about once per second and write
+            `host_system.csv` (one row per sample) and `host_system.json` (GPU, driver, CPU, RAM, network adapter and
+            power plan, read once) into the same session folder. Columns cover GPU and NVENC load, clocks, power draw
+            and limit, temperature and throttle reasons (NVIDIA, through NVML); CPU load per logical processor,
+            effective frequency, performance limit, DPC and interrupt time; memory load and page faults; traffic,
+            errors and drops of the network adapter used to reach the client and UDP receive errors; Wi-Fi signal,
+            RSSI, link rates, 802.11 generation, channel, band, access point changes, media streaming mode and, when
+            the driver reports them, retries and failures; power source, battery, power plan and power mode.
+            Wi-Fi roaming, channel changes, GPU throttling, CPU limits and power changes are also written to
+            `host_events.jsonl`. No SSID, BSSID, MAC address, IP address or serial number is written.
+            The sampler runs on a low-priority thread; the cost of each sample is in the `sample_cost_ms` column.
+            @note{Only Windows is measured for now. Needs `latency_log` to be enabled.}
+            @tip{`tools/latency/join_logs.py` adds a host section and compares the host state in seconds with and
+            without trouble.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            host_telemetry = disabled
+            @endcode</td>
+    </tr>
+</table>
+
+### host_telemetry_interval
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Milliseconds between host telemetry samples, from 250 to 10000.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            1000
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            host_telemetry_interval = 500
+            @endcode</td>
+    </tr>
+</table>
+
 ### file_apps
 
 <table>

@@ -827,6 +827,8 @@ namespace config {
 
     true,  // latency_log
     10,  // latency_log_keep
+    true,  // host_telemetry
+    1000,  // host_telemetry_interval
   };
 
   /**
@@ -1861,6 +1863,8 @@ namespace config {
     generic_f(vars, "adaptive_bitrate", stream.adaptive_bitrate, adaptive_bitrate::mode_from_view);
     bool_f(vars, "latency_log", stream.latency_log);
     int_between_f(vars, "latency_log_keep", stream.latency_log_keep, {1, 1000});
+    bool_f(vars, "host_telemetry", stream.host_telemetry);
+    int_between_f(vars, "host_telemetry_interval", stream.host_telemetry_interval, {250, 10000});
 
     path_f(vars, "file_apps", stream.file_apps);
 #ifndef __ANDROID__

@@ -133,6 +133,16 @@ namespace latency_log {
   /// @return Current session id, empty when not recording.
   std::string session_id();
 
+  /// @return Folder of the current session, empty when not recording.
+  std::filesystem::path session_dir();
+
+  /**
+   * @brief Write a human-readable line through the installed sink (sunshine.log). Used by host_telemetry.
+   * @param level Severity.
+   * @param message Text.
+   */
+  void log_message(level_e level, const std::string &message);
+
   /**
    * @brief Session clock: microseconds since the session t0. Before any session, since process start.
    * @param tp Time point to convert.

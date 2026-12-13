@@ -109,6 +109,44 @@ class PercentileTest(unittest.TestCase):
         self.assertIsNone(join_logs.percentile([], 50))
 
 
+def write_host_system(folder, rows=10, bad_at=None):
+    """host_system.csv with one sample a second from t=1.5 s; RSSI drops at sample bad_at."""
+    header = ["t_us", "interval_ms", "gpu_util_pct", "gpu_throttle", "cpu_util_pct", "net_if_type",
+              "wifi_rssi_dbm", "wifi_channel", "wifi_band_ghz", "wifi_phy", "power_source", "power_mode"]
+    with open(os.path.join(folder, "host_system.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        for i in range(rows):
+            rssi = -75 if i == bad_at else -50
+            throttle = "sw_power_cap" if i == bad_at else "none"
+            w.writerow([1_500_000 + i * 1_000_000, "" if i == 0 else 1000, 80, throttle, 30, "wifi", rssi, 52, 5, "ax",
+                        "ac", "best_performance"])
+    with open(os.path.join(folder, "host_system.json"), "w") as f:
+        json.dump({"schema": 1, "gpu_name": "RTX 3050", "interval_ms": 1000}, f)
+
+
+class HostStateTest(unittest.TestCase):
+    def test_trouble_samples_are_compared(self):
+        system_rows = [{"t_us": str(1_000_000 * i), "wifi_rssi_dbm": str(-75 if i == 3 else -50)} for i in range(1, 6)]
+        events = [{"t_us": 2_600_000, "type": "rfi_request"}, {"t_us": 2_700_000, "type": "client_fec", "unrecoverable": False}]
+        lines = join_logs.host_state_lines({}, system_rows, events, [], 16.667)
+        text = "\n".join(lines)
+        self.assertIn("trouble samples: 1 of 5", text)
+        rssi = next(line for line in lines if "Wi-Fi RSSI" in line)
+        self.assertTrue(rssi.rstrip().endswith("-75"), rssi)
+        self.assertIn("-50", rssi.split()[-2])
+
+    def test_stutters_count_as_trouble(self):
+        joined = [{"t_send_end_us": t} for t in (1_000_000, 1_016_667, 1_100_000, 1_116_667)]
+        self.assertEqual(join_logs.trouble_times([], joined, 16.667), [1_100_000])
+
+    def test_without_file(self):
+        lines = join_logs.host_state_lines({}, [], [], [], 16.667)
+        self.assertIn("no host_system.csv", lines[1])
+        lines = join_logs.host_state_lines({}, [], [{"type": "host_telemetry", "available": False}], [], 16.667)
+        self.assertIn("no counters could be read", lines[1])
+
+
 class EndToEndTest(unittest.TestCase):
     def test_host_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,6 +183,25 @@ class EndToEndTest(unittest.TestCase):
             self.assertAlmostEqual(matches[0]["network_ms"], 4.0, delta=0.5)
             self.assertAlmostEqual(matches[0]["inject_ms"], 0.3, delta=0.01)
             self.assertAlmostEqual(matches[0]["queued_ms"], 0.2, delta=0.01)
+
+    def test_host_system_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = os.path.join(tmp, "host")
+            write_session(host)
+            write_host_system(host, bad_at=1)
+            with open(os.path.join(host, "host_events.jsonl"), "a") as f:
+                f.write(json.dumps({"t_us": 2_000_000, "type": "idr_request"}) + "\n")
+                f.write(json.dumps({"t_us": 2_100_000, "type": "wifi_roam", "from_ap": 1, "to_ap": 2}) + "\n")
+            self.assertEqual(join_logs.main([host]), 0)
+            summary = read_text(os.path.join(host, "summary.txt"))
+            self.assertIn("Host state (host_system.csv)", summary)
+            self.assertIn("gpu_name RTX 3050", summary)
+            self.assertIn("samples 10 every 1000 ms", summary)
+            self.assertIn("trouble samples: 1 of 10", summary)
+            self.assertIn("GPU clock limits: sw_power_cap in 1 samples", summary)
+            self.assertIn("link: wifi, 802.11ax, 5 GHz, channel 52", summary)
+            self.assertIn("power: ac best_performance", summary)
+            self.assertIn("wifi_roam (from_ap 1, to_ap 2)", summary)
 
     def test_missing_host_rows_is_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:

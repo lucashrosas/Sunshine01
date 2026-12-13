@@ -5,12 +5,15 @@ Join Sunshine01 latency logs from the host (Sunshine) and the client (Moonlight)
 Usage:
     python join_logs.py <host_session_dir> [<client_session_dir>] [--out <dir>] [--period-ms 16.67]
 
-The host folder holds session.json, host_frames.csv and host_events.jsonl.
+The host folder holds session.json, host_frames.csv and host_events.jsonl, and, when host
+telemetry is on, host_system.csv and host_system.json (GPU, CPU, memory, network, Wi-Fi, power).
 The client folder (optional) holds session.json, client_frames.csv and client_events.jsonl.
 
 Outputs (in --out, default: the host folder):
     joined_frames.csv  one row per frame with every stage on the host clock
-    summary.txt        per-stage p50/p95/p99/max, frame-time stability and input latency
+    summary.txt        per-stage p50/p95/p99/max, frame-time stability, input latency and,
+                       with host telemetry, the Legion's state and how it differed when the
+                       stream had trouble (loss, RFI/IDR requests, unrecoverable FEC, stutters)
 
 Only the Python standard library is used.
 """
@@ -50,6 +53,34 @@ CLIENT_TIME_COLUMNS = [
 ]
 
 MAX_SANE_MS = 1000.0
+
+# host_system.csv columns shown in the report: (label, column, decimals)
+HOST_METRICS = [
+    ("GPU busy %", "gpu_util_pct", 0),
+    ("NVENC busy %", "gpu_enc_util_pct", 0),
+    ("GPU clock MHz", "gpu_clock_mhz", 0),
+    ("GPU power W", "gpu_power_w", 1),
+    ("GPU power limit W", "gpu_power_limit_w", 1),
+    ("GPU temp C", "gpu_temp_c", 0),
+    ("CPU busy %", "cpu_util_pct", 0),
+    ("busiest core %", "cpu_core_max_pct", 0),
+    ("CPU MHz", "cpu_freq_mhz", 0),
+    ("CPU perf limit %", "cpu_perf_limit_pct", 0),
+    ("CPU DPC %", "cpu_dpc_pct", 1),
+    ("Sunshine CPU %", "sunshine_cpu_pct", 1),
+    ("RAM used %", "mem_load_pct", 0),
+    ("hard faults/s", "hard_faults_per_s", 0),
+    ("net tx Mbps", "net_tx_mbps", 1),
+    ("Wi-Fi RSSI dBm", "wifi_rssi_dbm", 0),
+    ("Wi-Fi tx rate Mbps", "wifi_tx_rate_mbps", 0),
+    ("Wi-Fi retries/sample", "wifi_tx_retries", 0),
+    ("tx discards/sample", "net_tx_discards", 0),
+    ("UDP errors/sample", "udp_in_errors", 0),
+    ("sampling cost ms", "sample_cost_ms", 1),
+]
+
+# Host events that mean the stream had trouble around that time.
+TROUBLE_EVENTS = ("rfi_request", "idr_request", "client_loss_stats")
 
 
 def read_csv(path):
@@ -373,6 +404,127 @@ def build_summary(host_meta, host_rows, host_events, client_meta, client_rows, c
     return lines, joined
 
 
+def trouble_times(host_events, joined, period_ms):
+    """Times (host clock, us) when the stream had trouble: loss reports, RFI/IDR requests,
+    unrecoverable FEC blocks and host send stutters."""
+    times = []
+    for e in host_events:
+        t = to_float(e.get("t_us"))
+        if t is None:
+            continue
+        if e.get("type") in TROUBLE_EVENTS or (e.get("type") == "client_fec" and e.get("unrecoverable") is True):
+            times.append(t)
+    previous = None
+    for r in joined:
+        t = to_float(r.get("t_send_end_us"))
+        if t is None:
+            continue
+        if previous is not None and (t - previous) / 1000.0 > 1.5 * period_ms:
+            times.append(t)
+        previous = t
+    return sorted(times)
+
+
+def host_state_lines(system_meta, system_rows, host_events, joined, period_ms):
+    """Report section for host_system.csv: overall numbers, events, and good vs trouble samples."""
+    lines = ["Host state (host_system.csv)"]
+    if not system_rows:
+        if any(e.get("type") == "host_telemetry" and e.get("available") is False for e in host_events):
+            lines.append("  host telemetry was on but no counters could be read on this PC")
+        else:
+            lines.append("  no host_system.csv (host_telemetry off, or a build without it)")
+        return lines
+
+    facts = []
+    for key in ("gpu_name", "gpu_driver", "cpu_name", "ram_mb", "net_adapter", "power_plan", "power_mode"):
+        if system_meta.get(key) not in (None, ""):
+            facts.append(f"{key} {system_meta[key]}")
+    if facts:
+        lines.append("  " + ", ".join(str(f) for f in facts))
+    interval = system_meta.get("interval_ms")
+    lines.append(f"  samples {len(system_rows)}" + (f" every {interval} ms" if interval else ""))
+
+    # A sample covers the time since the previous one; mark it when trouble happened in that span.
+    troubles = trouble_times(host_events, joined, period_ms)
+    marks = []
+    previous_t = None
+    j = 0
+    for row in system_rows:
+        t = to_float(row.get("t_us"))
+        if t is None:
+            marks.append(False)
+            continue
+        start = previous_t if previous_t is not None else t - 1_000_000
+        while j < len(troubles) and troubles[j] <= start:
+            j += 1
+        marks.append(j < len(troubles) and troubles[j] <= t)
+        previous_t = t
+    bad = sum(1 for m in marks if m)
+
+    lines.append(
+        f"  {'metric':<20} {'p50':>8} {'p95':>8} {'min':>8} {'max':>8}   "
+        f"{'good avg':>9} {'trouble avg':>11}"
+    )
+    for label, column, digits in HOST_METRICS:
+        values = [to_float(r.get(column)) for r in system_rows]
+        present = [v for v in values if v is not None]
+        if not present:
+            continue
+        good = [v for v, m in zip(values, marks) if v is not None and not m]
+        worse = [v for v, m in zip(values, marks) if v is not None and m]
+        lines.append(
+            f"  {label:<20} {fmt(percentile(present, 50), digits):>8} {fmt(percentile(present, 95), digits):>8} "
+            f"{fmt(min(present), digits):>8} {fmt(max(present), digits):>8}   "
+            f"{fmt(statistics.mean(good) if good else None, digits):>9} "
+            f"{fmt(statistics.mean(worse) if worse else None, digits):>11}"
+        )
+    lines.append(
+        f"  trouble samples: {bad} of {len(system_rows)} (a sample is 'trouble' when loss, an RFI/IDR request, "
+        "unrecoverable FEC or a host stutter happened in it)"
+    )
+
+    def most_common(column):
+        counts = {}
+        for r in system_rows:
+            v = r.get(column) or ""
+            if v:
+                counts[v] = counts.get(v, 0) + 1
+        return max(counts, key=counts.get) if counts else None
+
+    throttled = {}
+    for r in system_rows:
+        reasons = r.get("gpu_throttle") or ""
+        if reasons and reasons != "none" and reasons != "gpu_idle":
+            throttled[reasons] = throttled.get(reasons, 0) + 1
+    if throttled:
+        lines.append("  GPU clock limits: " + ", ".join(f"{k} in {v} samples" for k, v in sorted(throttled.items())))
+    link = [most_common(c) for c in ("net_if_type", "wifi_phy", "wifi_band_ghz", "wifi_channel")]
+    if any(link):
+        lines.append(
+            f"  link: {link[0] or '?'}"
+            + (f", 802.11{link[1]}" if link[1] else "")
+            + (f", {link[2]} GHz" if link[2] else "")
+            + (f", channel {link[3]}" if link[3] else "")
+        )
+    power = [most_common(c) for c in ("power_source", "power_plan", "power_mode")]
+    if any(power):
+        lines.append("  power: " + " ".join(p for p in power if p))
+
+    host_types = ("wifi_roam", "wifi_channel_change", "wifi_state", "wifi_streaming_mode", "net_adapter_change",
+                  "gpu_throttle", "gpu_power_limit_change", "cpu_limited", "power_change")
+    events = [e for e in host_events if e.get("type") in host_types]
+    if events:
+        start = min(to_float(r.get("t_us")) or 0 for r in system_rows)
+        lines.append("  host changes:")
+        for e in events[:20]:
+            details = ", ".join(f"{k} {v}" for k, v in e.items() if k not in ("t_us", "type"))
+            t = to_float(e.get("t_us")) or 0
+            lines.append(f"    {(t - start) / 1e6:7.1f} s  {e['type']}" + (f" ({details})" if details else ""))
+        if len(events) > 20:
+            lines.append(f"    ... and {len(events) - 20} more in host_events.jsonl")
+    return lines
+
+
 def estimate_input_to_photon(joined, host_events, client_events, clock, period_ms):
     """
     p50 estimate = input network + host inject + half a game frame (waiting for the next game frame)
@@ -457,6 +609,11 @@ def main(argv=None):
     lines, joined = build_summary(
         host_meta, host_rows, host_events, client_meta, client_rows, client_events, clock, period_ms
     )
+
+    system_rows = read_csv(os.path.join(args.host_dir, "host_system.csv"))
+    system_meta = read_json(os.path.join(args.host_dir, "host_system.json"))
+    lines.append("")
+    lines.extend(host_state_lines(system_meta, system_rows, host_events, joined, period_ms))
 
     out_dir = args.out or args.host_dir
     os.makedirs(out_dir, exist_ok=True)

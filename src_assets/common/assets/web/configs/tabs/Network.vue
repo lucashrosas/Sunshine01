@@ -208,5 +208,20 @@ const effectivePort = computed(() => Number(config.value?.port ?? defaultMoonlig
       <div class="form-text">{{ $t('config.latency_log_keep_desc') }}</div>
     </div>
 
+    <!-- Host telemetry (Sunshine01) -->
+    <Checkbox class="mb-3"
+              id="host_telemetry"
+              locale-prefix="config"
+              v-model="config.host_telemetry"
+              default="true"
+    ></Checkbox>
+
+    <!-- Host telemetry interval -->
+    <div class="mb-3">
+      <label for="host_telemetry_interval" class="form-label">{{ $t('config.host_telemetry_interval') }}</label>
+      <input type="number" min="250" max="10000" step="250" class="form-control" id="host_telemetry_interval" placeholder="1000" v-model="config.host_telemetry_interval" />
+      <div class="form-text">{{ $t('config.host_telemetry_interval_desc') }}</div>
+    </div>
+
   </div>
 </template>
